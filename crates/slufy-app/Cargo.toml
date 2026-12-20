@@ -1,0 +1,19 @@
+[package]
+name = "slufy-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "slufy"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+slufy-config = { path = "../slufy-config" }
+slufy-core = { path = "../slufy-core" }
+slufy-platform = { path = "../slufy-platform" }
+slufy-ui = { path = "../slufy-ui" }

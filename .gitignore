@@ -1,0 +1,14 @@
+# Rust / Cargo
+/target/
+/dist/
+**/*.rs.bk
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.log

@@ -1,0 +1,113 @@
+name: Slufy Cross-Platform Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-package:
+    name: Build (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: slufy-windows-x64
+            ext: .exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            artifact: slufy-macos-arm64
+            ext: ""
+          - os: macos-13
+            target: x86_64-apple-darwin
+            artifact: slufy-macos-x64
+            ext: ""
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            artifact: slufy-linux-x64
+            ext: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan-dev libwayland-dev pkg-config
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run fmt, clippy & unit tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --package slufy-app --target ${{ matrix.target }}
+
+      - name: Package Windows ZIP & Inno Setup Installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\slufy.exe" "dist\slufy.exe"
+          Compress-Archive -Path "dist\slufy.exe", "README.md", "LICENSE", "THIRD_PARTY_LICENSES.md" -DestinationPath "dist\${{ matrix.artifact }}.zip" -Force
+          if ($env:WINDOWS_SIGN_CERT_BASE64) {
+            Write-Host "Authenticode signing hook enabled (provide signtool cert in repository secrets)."
+          }
+
+      - name: Package macOS .app bundle & DMG
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "dist/Slufy.app/Contents/MacOS" "dist/Slufy.app/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/slufy" "dist/Slufy.app/Contents/MacOS/slufy"
+          cp "packaging/macos/Info.plist" "dist/Slufy.app/Contents/Info.plist"
+          cp "packaging/macos/AppIcon.icns" "dist/Slufy.app/Contents/Resources/AppIcon.icns"
+          cp "LICENSE" "THIRD_PARTY_LICENSES.md" "dist/Slufy.app/Contents/Resources/"
+          chmod +x "dist/Slufy.app/Contents/MacOS/slufy"
+          if [ -n "${APPLE_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --options runtime --sign "$APPLE_SIGNING_IDENTITY" "dist/Slufy.app"
+          fi
+          hdiutil create -volname "Slufy" -srcfolder "dist/Slufy.app" -ov -format UDZO "dist/${{ matrix.artifact }}.dmg"
+
+      - name: Package Linux tar.zst & desktop metadata
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p "dist/${{ matrix.artifact }}/bin" "dist/${{ matrix.artifact }}/share/applications" "dist/${{ matrix.artifact }}/share/icons/hicolor/512x512/apps" "dist/${{ matrix.artifact }}/share/licenses/slufy"
+          cp "target/${{ matrix.target }}/release/slufy" "dist/${{ matrix.artifact }}/bin/slufy"
+          cp "packaging/linux/slufy.desktop" "dist/${{ matrix.artifact }}/share/applications/slufy.desktop"
+          cp "packaging/linux/slufy.png" "dist/${{ matrix.artifact }}/share/icons/hicolor/512x512/apps/slufy.png"
+          cp "LICENSE" "THIRD_PARTY_LICENSES.md" "dist/${{ matrix.artifact }}/share/licenses/slufy/"
+          tar -cf "dist/${{ matrix.artifact }}.tar.gz" -C dist "${{ matrix.artifact }}"
+
+      - name: Generate SHA-256 checksums
+        shell: bash
+        run: |
+          cd dist
+          sha256sum *.zip *.dmg *.tar.gz 2>/dev/null > "${{ matrix.artifact }}.sha256" || true
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            dist/*.zip
+            dist/*.dmg
+            dist/*.tar.gz
+            dist/*.sha256

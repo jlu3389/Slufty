@@ -1,0 +1,18 @@
+[package]
+name = "slufy-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flate2.workspace = true
+lzma-rs.workspace = true
+sevenz-rust2.workspace = true
+slufy-vfs = { path = "../slufy-vfs" }
+tar.workspace = true
+zip.workspace = true
+zstd.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "slufy-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
+serde.workspace = true
+slufy-vfs = { path = "../slufy-vfs" }
+zeroize.workspace = true

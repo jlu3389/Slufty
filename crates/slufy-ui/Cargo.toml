@@ -1,0 +1,25 @@
+[package]
+name = "slufy-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+image.workspace = true
+jiff.workspace = true
+nucleo-matcher.workspace = true
+slufy-archive = { path = "../slufy-archive" }
+slufy-config = { path = "../slufy-config" }
+slufy-core = { path = "../slufy-core" }
+slufy-i18n = { path = "../slufy-i18n" }
+slufy-net = { path = "../slufy-net" }
+slufy-ops = { path = "../slufy-ops" }
+slufy-platform = { path = "../slufy-platform" }
+slufy-plugin-sdk = { path = "../slufy-plugin-sdk" }
+slufy-search = { path = "../slufy-search" }
+slufy-tools = { path = "../slufy-tools" }
+slufy-vfs = { path = "../slufy-vfs" }

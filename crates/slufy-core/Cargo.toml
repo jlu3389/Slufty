@@ -1,0 +1,17 @@
+[package]
+name = "slufy-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+encoding_rs.workspace = true
+image.workspace = true
+jiff.workspace = true
+memmap2.workspace = true
+nucleo-matcher.workspace = true
+sysinfo.workspace = true

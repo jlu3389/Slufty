@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Slufy
+GenericName=Dual-Pane File Workbench
+GenericName[zh_CN]=双面板文件工作台
+Comment=High-performance GPU-accelerated dual-pane file manager written in Rust
+Comment[zh_CN]=基于 Rust 与 GPUI 的高性能跨平台双面板文件工作台
+Exec=slufy %F
+Icon=slufy
+Terminal=false
+Categories=System;FileManager;Utility;
+Keywords=file;manager;commander;dual-pane;archive;ftp;
+StartupNotify=true
+MimeType=inode/directory;
