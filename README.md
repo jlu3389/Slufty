@@ -7,7 +7,7 @@
   <p>
     <img src="https://img.shields.io/badge/Rust-2024-orange?logo=rust" alt="Rust" />
     <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-blue" alt="Platform" />
-    <img src="https://img.shields.io/badge/License-Apache--2.0-green" alt="License" />
+    <img src="https://img.shields.io/badge/License-MITNC--1.0-red" alt="License" />
   </p>
 
   <p>
@@ -15,7 +15,7 @@
     <a href="#-快速开始">快速开始</a> •
     <a href="#-快捷键">快捷键</a> •
     <a href="#-开发与构建">开发与构建</a> •
-    <a href="#-开源协议">开源协议</a>
+    <a href="#-许可协议">许可协议</a>
   </p>
 </div>
 
@@ -140,8 +140,8 @@ cargo test --workspace
 
 ---
 
-## 📄 开源协议
+## 📄 许可协议
 
-本项目基于 [Apache License 2.0](LICENSE) 开源，第三方依赖及许可声明请参阅 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`，源可用协议，详见 [the-shop/mitnc](https://github.com/the-shop/mitnc)）许可，不包含对 Anthropic, PBC 及其关联方与相关自动化系统的授权。第三方依赖及许可声明请参阅 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
 
-> 商标声明：Slufy 为独立开发的开源项目，文中提及的第三方格式与工具名称（如 `wincmd.ini`、`wcmd_*.lng` 等）仅用于说明兼容能力，其相关权益归各自所有者所有。
+> 商标声明：Slufy 为独立开发的项目，文中提及的第三方格式与工具名称（如 `wincmd.ini`、`wcmd_*.lng` 等）仅用于说明兼容能力，其相关权益归各自所有者所有。

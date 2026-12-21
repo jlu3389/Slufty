@@ -1,6 +1,6 @@
 # Third-Party Open Source Licenses
 
-Slufy itself is licensed under the **Apache License, Version 2.0** (see [LICENSE](LICENSE)).
+Slufy itself is licensed under the **MIT + NO CLAUDE License (MITNC-1.0)** (`LicenseRef-MITNC-1.0`, see [LICENSE](LICENSE) and [the-shop/mitnc](https://github.com/the-shop/mitnc)).
 
 In accordance with open-source attribution and binary redistribution obligations, this document discloses third-party Rust crates included in Slufy's dependency graph (`Cargo.lock`), with particular attention to file-level weak copyleft (`MPL-2.0`) and multi-licensed components.
 
