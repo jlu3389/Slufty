@@ -11,6 +11,10 @@
   </p>
 
   <p>
+    <strong>简体中文</strong> · <a href="README.en.md">English</a>
+  </p>
+
+  <p>
     <a href="#-核心特性">核心特性</a> •
     <a href="#-快速开始">快速开始</a> •
     <a href="#-快捷键">快捷键</a> •
