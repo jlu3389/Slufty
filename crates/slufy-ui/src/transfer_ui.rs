@@ -72,6 +72,7 @@ pub(crate) struct ActiveTransfer {
     pub progress: TransferProgress,
     pub handle: Option<TransferHandle>,
     pub conflict: Option<ActiveConflict>,
+    pub collapsed: bool,
     pub _task: Option<Task<()>>,
 }
 
@@ -666,7 +667,7 @@ pub(crate) fn render_progress_overlay(
     let p = &transfer.progress;
     let frac = p.fraction();
     let pct = (frac * 100.0).round() as u32;
-    let bar_track_w: f32 = 424.0;
+    let bar_track_w: f32 = 286.0;
     let bar_fill_w = (bar_track_w * frac).round().clamp(4.0, bar_track_w);
 
     let (icon, accent) = match p.kind {
@@ -688,11 +689,7 @@ pub(crate) fn render_progress_overlay(
     );
     let item_unit = tr(locale, " 项", " items");
     let right_metrics = match eta_text {
-        Some(eta) => format!(
-            "{speed_text} · {eta} · {}/{}{item_unit}",
-            format_count(p.done_items),
-            format_count(p.total_items)
-        ),
+        Some(eta) => format!("{speed_text} · {eta}"),
         None => format!(
             "{speed_text} · {}/{}{item_unit}",
             format_count(p.done_items),
@@ -717,13 +714,17 @@ pub(crate) fn render_progress_overlay(
         .id("transfer-progress-floating")
         .absolute()
         .right(px(16.0))
-        .bottom(px(102.0))
-        .w(px(456.0))
+        .bottom(px(42.0))
+        .w(px(312.0))
         .p_3()
         .rounded(px(10.0))
         .bg(theme.popover)
         .border_1()
-        .border_color(theme.border)
+        .border_color(theme.blue)
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
         .child(
             v_flex()
                 .gap_2()
@@ -731,16 +732,20 @@ pub(crate) fn render_progress_overlay(
                     h_flex()
                         .items_center()
                         .justify_between()
+                        .gap_1()
                         .child(
                             h_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .items_center()
-                                .gap_2()
+                                .gap_1p5()
                                 .child(Icon::new(icon).small().text_color(accent))
                                 .child(
                                     div()
                                         .text_xs()
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
+                                        .truncate()
                                         .child(match locale {
                                             Locale::ZhCn => {
                                                 format!("正在{}…", p.kind.label_for(false))
@@ -752,15 +757,32 @@ pub(crate) fn render_progress_overlay(
                                 ),
                         )
                         .child(
-                            Button::new("transfer-cancel-btn")
-                                .tab_stop(false)
-                                .xsmall()
-                                .ghost()
-                                .icon(LucideIcon::X)
-                                .label(tr(locale, "取消", "Cancel"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_active_transfer(cx);
-                                })),
+                            h_flex()
+                                .flex_none()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    Button::new("transfer-collapse-btn")
+                                        .tab_stop(false)
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(LucideIcon::Minimize2)
+                                        .label(tr(locale, "收起", "Hide"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_active_transfer_collapsed(true, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("transfer-cancel-btn")
+                                        .tab_stop(false)
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(LucideIcon::X)
+                                        .label(tr(locale, "取消", "Cancel"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_active_transfer(cx);
+                                        })),
+                                ),
                         ),
                 )
                 .child(
@@ -787,15 +809,19 @@ pub(crate) fn render_progress_overlay(
                     h_flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .text_xs()
                         .font_family(mono_font)
                         .child(
                             div()
+                                .flex_none()
                                 .text_color(theme.foreground)
                                 .child(format!("{pct}% · {bytes_text}")),
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_color(theme.muted_foreground)
                                 .child(right_metrics),
                         ),

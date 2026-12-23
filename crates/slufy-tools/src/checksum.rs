@@ -1,10 +1,10 @@
 use std::{
     fs::{self, File},
     io::{BufReader, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChecksumAlgorithm {
@@ -159,6 +159,61 @@ pub fn format_manifest(entries: &[ChecksumEntry], algo: ChecksumAlgorithm) -> St
     out
 }
 
+fn validate_manifest_relpath(base_dir: &Path, raw_name: &str) -> Result<PathBuf> {
+    if raw_name.is_empty() || raw_name.contains('\0') || raw_name.chars().any(|c| c.is_control()) {
+        bail!("校验清单包含空路径或非法控制字符");
+    }
+    if raw_name.contains(':') {
+        bail!("校验清单包含禁止的驱动器前缀或 NTFS 备用数据流路径: {raw_name}");
+    }
+    if raw_name.starts_with('/') || raw_name.starts_with('\\') {
+        bail!("校验清单不允许引用绝对路径: {raw_name}");
+    }
+
+    let norm = raw_name.replace('\\', "/");
+    for seg in norm.split('/') {
+        if seg == ".." {
+            bail!("校验清单不允许越界访问上级目录: {raw_name}");
+        }
+    }
+
+    let mut clean_rel = PathBuf::new();
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(part) => clean_rel.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("校验清单包含越界路径组件: {raw_name}");
+            }
+        }
+    }
+    if clean_rel.as_os_str().is_empty() {
+        bail!("校验清单路径无效: {raw_name}");
+    }
+
+    let mut cur = base_dir.to_path_buf();
+    for comp in clean_rel.components() {
+        if let Component::Normal(part) = comp {
+            cur.push(part);
+            if let Ok(meta) = fs::symlink_metadata(&cur) {
+                if meta.file_type().is_symlink() {
+                    bail!("校验清单拒绝穿透符号链接: {}", cur.display());
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        bail!("校验清单拒绝穿透重解析点: {}", cur.display());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(base_dir.join(clean_rel))
+}
+
 pub fn verify_checksum_manifest(
     manifest_path: &Path,
     fallback_algo: ChecksumAlgorithm,
@@ -194,7 +249,7 @@ pub fn verify_checksum_manifest(
         let Some((file_name, expected)) = parsed else {
             continue;
         };
-        let target = base_dir.join(&file_name);
+        let target = validate_manifest_relpath(base_dir, &file_name)?;
         if !target.exists() {
             rows.push(ChecksumVerifyRow {
                 file_name,
@@ -249,6 +304,22 @@ mod tests {
             let verified = verify_checksum_manifest(&manifest_path, *algo).unwrap();
             assert_eq!(verified.len(), 1);
             assert_eq!(verified[0].status, ChecksumVerifyStatus::Ok);
+        }
+
+        // Malicious manifest paths (ParentDir, RootDir, Prefix, NTFS ADS) must be rejected.
+        for bad_entry in [
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ../secret.txt\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sub/../../secret.txt\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  /etc/passwd\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  C:\\Windows\\win.ini\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sample.bin:Zone.Identifier\n",
+        ] {
+            let evil_manifest = dir.join("evil.sha256");
+            fs::write(&evil_manifest, bad_entry).unwrap();
+            assert!(
+                verify_checksum_manifest(&evil_manifest, ChecksumAlgorithm::Sha256).is_err(),
+                "expected malicious manifest line `{bad_entry}` to fail"
+            );
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -37,14 +37,22 @@ use slufy_archive::{
     pack_files, read_archive_entry_bytes, test_archive_integrity,
 };
 use slufy_config::{
-    HotlistEntry, MacroContext, SavedSortColumn, SavedTab, SlufyConfig, ThemePreference,
-    default_config_path, expand_command_macros, import_wincmd_ini, quote_shell_arg,
+    ArchiveDefaultFormat, DateFormat, DefaultConflictPolicy, FilterMatchMode, HotlistEntry,
+    MacroContext, RowDensity, SavedSortColumn, SavedTab, SizeUnit, SlufyConfig, StartupDirPolicy,
+    ThemePreference, default_config_path, expand_command_argv, expand_command_macros,
+    import_wincmd_ini, quote_shell_arg,
 };
+#[cfg(target_os = "windows")]
+use slufy_core::resolve_windows_system_exe;
 use slufy_core::{
-    CommandDef, CommandId, DirEntry, EntryKind, FileCategory, MappedViewer, PanelSide, PanelState,
-    SortColumn, TextEncodingChoice, VirtualPaneMode, VolumeInfo, command_shortcut,
-    commands::filter_commands, compact_command_shortcut, format_bytes, format_count, list_volumes,
-    open_terminal_at, open_with_configured_editor, open_with_default_app, reveal_in_file_manager,
+    ByteFormatMode, CommandDef, CommandId, DirEntry, EntryKind, FileCategory, MappedViewer,
+    PanelFilterMode, PanelSide, PanelState, ShortcutPlatform, SortColumn, TextEncodingChoice,
+    TimeFormatMode, VirtualPaneMode, VolumeInfo, command_shortcut,
+    commands::{builtin_commands, filter_commands},
+    effective_shortcut, effective_shortcut_for, find_shortcut_conflict, format_bytes,
+    format_bytes_mode, format_count, format_timestamp_mode, list_volumes, open_terminal_at,
+    open_with_configured_editor, open_with_default_app, resolve_program_no_cwd,
+    reveal_in_file_manager, validate_single_component_name,
     viewer::ViewerMode,
 };
 use slufy_i18n::{Locale, strings_for, tr};
@@ -58,8 +66,9 @@ use slufy_ops::{
     spawn_move, undo_batch_rename,
 };
 use slufy_platform::{
-    DirectoryWatcher, ExternalDragPayload, FileClipboardOp, detect_external_index,
-    read_files_from_clipboard, write_files_to_clipboard,
+    DirectoryWatcher, ExternalDragPayload, FileClipboardOp, configure_background_command,
+    detect_external_index, detect_system_dark_mode, read_files_from_clipboard, run_command_bounded,
+    write_files_to_clipboard,
 };
 use slufy_plugin_sdk::{CustomColumnSet, PluginHost, ViewModeRule};
 use slufy_search::{SearchHit, SearchQuery, collect_branch_view_files, run_search};
@@ -70,6 +79,7 @@ use slufy_tools::{
     find_duplicates, format_manifest, inspect_file_attrs, load_descriptions,
     render_printable_html_report_for, set_description, split_file,
 };
+use zeroize::Zeroizing;
 
 use crate::{
     actions::*,
@@ -80,7 +90,7 @@ use crate::{
     mrt_ui::{MrtModalState, render_mrt_modal},
     nav_ui::{
         NavOverlayKind, NavOverlayState, render_breadcrumb_or_input, render_command_bar,
-        render_nav_overlay,
+        render_drive_pill, render_drive_popover, render_nav_overlay,
     },
     net_plugin_ui::{
         FtpModalState, PluginModalState, PluginModalTab, QueueModalState, render_ftp_modal,
@@ -91,11 +101,12 @@ use crate::{
         render_utilities_modal,
     },
     search_ui::{SearchModalState, render_search_modal},
+    sidebar_ui::render_unified_sidebar,
     tools_ui::{
         AttrsCommentModalState, ChecksumDupsModalState, ChecksumModalTab, DiffModalState,
-        DiffViewMode, SettingsModalState, SettingsTab, SyncModalState, render_attrs_comment_modal,
-        render_checksum_dups_modal, render_diff_modal, render_dir_tree_panel,
-        render_settings_modal, render_sync_modal, render_thumbnail_grid,
+        DiffViewMode, SettingsCategory, SettingsEvent, SettingsModalState, SyncModalState,
+        render_attrs_comment_modal, render_checksum_dups_modal, render_diff_modal,
+        render_dir_tree_panel, render_settings_center, render_sync_modal, render_thumbnail_grid,
     },
     transfer_ui::{
         ActiveConflict, ActiveTransfer, DragBadge, PaneDragPayload, TransferConfirmDialog,
@@ -103,7 +114,6 @@ use crate::{
     },
 };
 
-const ROW_HEIGHT: f32 = 28.0;
 const VIEWER_ROW_HEIGHT: f32 = 22.0;
 const ROW_PAD_LEFT: f32 = 12.0;
 const ROW_PAD_RIGHT: f32 = 16.0;
@@ -111,6 +121,49 @@ const COL_ICON_W: f32 = 24.0;
 const COL_EXT_W: f32 = 52.0;
 const COL_SIZE_W: f32 = 82.0;
 const COL_MODIFIED_W: f32 = 130.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickPaletteToggle {
+    UnifiedSidebar,
+    FnKeyBar,
+    RowDensity,
+    CommandBar,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PaletteEntry {
+    QuickToggle(QuickPaletteToggle),
+    Command(&'static CommandDef),
+}
+
+fn config_filter_to_core(mode: FilterMatchMode) -> PanelFilterMode {
+    match mode {
+        FilterMatchMode::Fuzzy => PanelFilterMode::Fuzzy,
+        FilterMatchMode::Substring => PanelFilterMode::Substring,
+        FilterMatchMode::Wildcard => PanelFilterMode::Wildcard,
+    }
+}
+
+fn spawn_external_argv(argv: &[String], work_dir: &std::path::Path) -> std::io::Result<()> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "empty command",
+        ));
+    };
+    let Some(resolved_exe) = resolve_program_no_cwd(prog) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("executable `{prog}` not found in system PATH"),
+        ));
+    };
+    let mut cmd = std::process::Command::new(resolved_exe);
+    cmd.args(args);
+    if work_dir.is_dir() {
+        cmd.current_dir(work_dir);
+    }
+    cmd.spawn().map(|_| ())
+}
 
 pub(crate) struct PaneWidgets {
     pub(crate) panel: PanelState,
@@ -120,6 +173,104 @@ pub(crate) struct PaneWidgets {
     path_editing: bool,
     filter_input: Entity<InputState>,
     descriptions: BTreeMap<String, String>,
+}
+
+struct PrivatePreviewDir {
+    dir: PathBuf,
+    seq: u64,
+}
+
+impl PrivatePreviewDir {
+    fn create() -> Option<Self> {
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for attempt in 0..8u32 {
+            let now_nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let stack_anchor = &attempt as *const u32 as usize;
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&pid.to_le_bytes());
+            hasher.update(&now_nanos.to_le_bytes());
+            hasher.update(&stack_anchor.to_le_bytes());
+            hasher.update(&attempt.to_le_bytes());
+            let token = &hasher.finalize().to_hex()[..24];
+            let candidate = base.join(format!("slufy_prv_{pid}_{token}"));
+            if std::fs::symlink_metadata(&candidate).is_ok() {
+                continue;
+            }
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(0o700);
+            }
+            if builder.create(&candidate).is_ok() {
+                return Some(Self {
+                    dir: candidate,
+                    seq: 0,
+                });
+            }
+        }
+        None
+    }
+
+    fn write_preview_file(&mut self, raw_name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+        use std::io::Write as _;
+
+        let meta = std::fs::symlink_metadata(&self.dir)?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "preview staging directory is invalid or a symlink",
+            ));
+        }
+        self.seq = self.seq.wrapping_add(1);
+        let clean_tail: String = raw_name
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("entry")
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        let trimmed_tail = clean_tail.trim_matches(['.', ' ']);
+        let safe_tail = if trimmed_tail.is_empty() {
+            "entry"
+        } else {
+            trimmed_tail
+        };
+        let target = self.dir.join(format!("p{:04}_{safe_tail}", self.seq));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&target)?;
+        file.write_all(bytes)?;
+        Ok(target)
+    }
+}
+
+impl Drop for PrivatePreviewDir {
+    fn drop(&mut self) {
+        if let Ok(meta) = std::fs::symlink_metadata(&self.dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+        {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 struct InlineRenameSession {
@@ -167,19 +318,23 @@ pub struct SlufyWorkspace {
     viewer_search_input: Entity<InputState>,
     viewer_search_hits: Vec<usize>,
     viewer_search_cursor: usize,
+    private_preview_dir: Option<PrivatePreviewDir>,
     palette_open: bool,
     palette_cursor: usize,
     palette_input: Entity<InputState>,
     palette_matcher: Matcher,
     palette_scroll: UniformListScrollHandle,
     nav_overlay: Option<NavOverlayState>,
+    drive_popover: Option<PanelSide>,
     cmdline_input: Entity<InputState>,
+    cmdline_temp_open: bool,
     watcher: Option<DirectoryWatcher>,
     _watch_task: Option<Task<()>>,
     inline_rename: Option<InlineRenameSession>,
     new_entry: Option<NewEntrySession>,
     transfer_confirm: Option<TransferConfirmDialog>,
     active_transfer: Option<ActiveTransfer>,
+    last_copy_verify_targets: Option<(Vec<PathBuf>, PathBuf)>,
     pack_dialog: Option<PackDialogState>,
     integrity_modal: Option<IntegrityModalState>,
     search_modal: Option<SearchModalState>,
@@ -298,18 +453,55 @@ impl SlufyWorkspace {
             }
         };
 
-        let left_panel = restore_panel_from_saved(
-            left_override.clone().unwrap_or_else(|| cwd.clone()),
+        let use_session_restore = persist_config
+            && config.startup_policy == StartupDirPolicy::RestoreSession
+            && config.auto_save_session;
+
+        let fixed_left = (config.startup_policy == StartupDirPolicy::FixedDirs)
+            .then(|| config.default_left_dir.clone().filter(|p| p.is_dir()))
+            .flatten();
+        let fixed_right = (config.startup_policy == StartupDirPolicy::FixedDirs)
+            .then(|| config.default_right_dir.clone().filter(|p| p.is_dir()))
+            .flatten();
+
+        let mut left_panel = restore_panel_from_saved(
+            left_override
+                .clone()
+                .or(fixed_left)
+                .unwrap_or_else(|| cwd.clone()),
             &config.left_tabs,
             config.left_active_tab,
-            persist_config && left_override.is_none(),
+            use_session_restore && left_override.is_none(),
         );
-        let right_panel = restore_panel_from_saved(
-            right_override.clone().unwrap_or(default_right),
+        let mut right_panel = restore_panel_from_saved(
+            right_override
+                .clone()
+                .or(fixed_right)
+                .unwrap_or(default_right),
             &config.right_tabs,
             config.right_active_tab,
-            persist_config && right_override.is_none(),
+            use_session_restore && right_override.is_none(),
         );
+
+        let initial_filter_mode = config_filter_to_core(config.filter_match_mode);
+        left_panel.set_list_options(config.dirs_first, config.natural_sort, initial_filter_mode);
+        right_panel.set_list_options(config.dirs_first, config.natural_sort, initial_filter_mode);
+        if !(use_session_restore && left_override.is_none()) {
+            left_panel.with_active_tab(|tab, m, s| {
+                if tab.show_hidden != config.show_hidden_default {
+                    tab.show_hidden = config.show_hidden_default;
+                    tab.rebuild_visible(m, s);
+                }
+            });
+        }
+        if !(use_session_restore && right_override.is_none()) {
+            right_panel.with_active_tab(|tab, m, s| {
+                if tab.show_hidden != config.show_hidden_default {
+                    tab.show_hidden = config.show_hidden_default;
+                    tab.rebuild_visible(m, s);
+                }
+            });
+        }
 
         let locale = Locale::from_code(&config.locale);
         let i18n = strings_for(locale);
@@ -334,8 +526,8 @@ impl SlufyWorkspace {
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 locale,
-                "搜索命令名称、cm_* 编号或快捷键…",
-                "Search commands, cm_* IDs, or shortcuts…",
+                "搜索命令、快捷键或直接切换界面设置…",
+                "Search commands, shortcuts, or toggle UI settings…",
             ))
         });
         let cmdline_input =
@@ -493,6 +685,11 @@ impl SlufyWorkspace {
         let vertical_split = config.vertical_split;
         let show_dir_tree = config.show_dir_tree;
         let thumbnail_mode = config.thumbnail_mode;
+        let mut transfer_queue = TransferQueueManager::new();
+        if config.transfer_speed_limit_kbps > 0 {
+            transfer_queue.speed_limit_kbps = Some(config.transfer_speed_limit_kbps as u64);
+        }
+        apply_custom_key_bindings(&config.custom_shortcuts, cx);
         #[cfg(target_os = "macos")]
         sync_macos_menus(locale, cx);
         let left_descs = load_descriptions(&left_panel.tab().current_dir);
@@ -538,19 +735,23 @@ impl SlufyWorkspace {
             viewer_search_input,
             viewer_search_hits: Vec::new(),
             viewer_search_cursor: 0,
+            private_preview_dir: None,
             palette_open: false,
             palette_cursor: 0,
             palette_input,
             palette_matcher: Matcher::new(Config::DEFAULT),
             palette_scroll: UniformListScrollHandle::default(),
             nav_overlay: None,
+            drive_popover: None,
             cmdline_input,
+            cmdline_temp_open: false,
             watcher,
             _watch_task: Some(watch_task),
             inline_rename: None,
             new_entry: None,
             transfer_confirm: None,
             active_transfer: None,
+            last_copy_verify_targets: None,
             pack_dialog: None,
             integrity_modal: None,
             search_modal: None,
@@ -565,9 +766,9 @@ impl SlufyWorkspace {
             checksum_modal: None,
             attrs_modal: None,
             settings_modal: None,
-            ftp_profiles: FtpProfile::sample_profiles(),
+            ftp_profiles: Vec::new(),
             credential_vault: CredentialVault::new(),
-            transfer_queue: TransferQueueManager::new(),
+            transfer_queue,
             plugin_host: PluginHost::with_builtin_plugins(),
             view_mode_rules: ViewModeRule::default_rules(),
             custom_column_sets: CustomColumnSet::default_sets(),
@@ -654,10 +855,10 @@ impl SlufyWorkspace {
                 .attrs_modal
                 .as_ref()
                 .is_some_and(|a| a.comment_input.focus_handle(cx).is_focused(window))
-            || self.settings_modal.as_ref().is_some_and(|s| {
-                s.editor_input.focus_handle(cx).is_focused(window)
-                    || s.ignore_input.focus_handle(cx).is_focused(window)
-            })
+            || self
+                .settings_modal
+                .as_ref()
+                .is_some_and(|s| s.is_any_input_focused(window, cx))
             || self.ftp_modal.as_ref().is_some_and(|f| {
                 f.host_input.focus_handle(cx).is_focused(window)
                     || f.port_input.focus_handle(cx).is_focused(window)
@@ -674,6 +875,7 @@ impl SlufyWorkspace {
     fn has_blocking_modal(&self) -> bool {
         self.palette_open
             || self.nav_overlay.is_some()
+            || self.drive_popover.is_some()
             || self.inline_rename.is_some()
             || self.new_entry.is_some()
             || self.transfer_confirm.is_some()
@@ -809,48 +1011,47 @@ impl SlufyWorkspace {
         }
     }
 
-    fn save_config_if_enabled(&mut self, cx: &App) {
+    fn save_config_if_enabled(&mut self, _cx: &App) {
         if !self.persist_config {
             return;
         }
-        self.config.theme = if cx.theme().is_dark() {
-            ThemePreference::Dark
-        } else {
-            ThemePreference::Light
-        };
         self.config.vertical_split = self.vertical_split;
-        self.config.left_tabs = self
-            .left
-            .panel
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.clone(),
-                custom_title: t.custom_title.clone(),
-                locked: t.locked,
-                locked_root: t.locked_root.clone(),
-                sort_col: core_sort_to_saved(t.sort_col),
-                sort_asc: t.sort_asc,
-                show_hidden: t.show_hidden,
-            })
-            .collect();
-        self.config.left_active_tab = self.left.panel.active_tab;
-        self.config.right_tabs = self
-            .right
-            .panel
-            .tabs
-            .iter()
-            .map(|t| SavedTab {
-                path: t.current_dir.clone(),
-                custom_title: t.custom_title.clone(),
-                locked: t.locked,
-                locked_root: t.locked_root.clone(),
-                sort_col: core_sort_to_saved(t.sort_col),
-                sort_asc: t.sort_asc,
-                show_hidden: t.show_hidden,
-            })
-            .collect();
-        self.config.right_active_tab = self.right.panel.active_tab;
+        self.config.show_dir_tree = self.dir_tree_open;
+        self.config.thumbnail_mode = self.thumbnail_mode;
+        if self.config.auto_save_session {
+            self.config.left_tabs = self
+                .left
+                .panel
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    path: t.current_dir.clone(),
+                    custom_title: t.custom_title.clone(),
+                    locked: t.locked,
+                    locked_root: t.locked_root.clone(),
+                    sort_col: core_sort_to_saved(t.sort_col),
+                    sort_asc: t.sort_asc,
+                    show_hidden: t.show_hidden,
+                })
+                .collect();
+            self.config.left_active_tab = self.left.panel.active_tab;
+            self.config.right_tabs = self
+                .right
+                .panel
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    path: t.current_dir.clone(),
+                    custom_title: t.custom_title.clone(),
+                    locked: t.locked,
+                    locked_root: t.locked_root.clone(),
+                    sort_col: core_sort_to_saved(t.sort_col),
+                    sort_asc: t.sort_asc,
+                    show_hidden: t.show_hidden,
+                })
+                .collect();
+            self.config.right_active_tab = self.right.panel.active_tab;
+        }
         let _ = self.config.save_to_path(&self.config_path);
     }
 
@@ -896,6 +1097,7 @@ impl SlufyWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.palette_open = false;
+        self.drive_popover = None;
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         self.nav_overlay = Some(NavOverlayState {
@@ -1045,16 +1247,29 @@ impl SlufyWorkspace {
                 let report = import_wincmd_ini(&content, &mut self.config);
                 self.save_config_if_enabled(cx);
                 let tabs_imported = report.left_tabs_imported + report.right_tabs_imported;
+                let editor_note = match (&report.ignored_external_editor, self.locale.is_en()) {
+                    (Some(ed), true) => {
+                        format!(
+                            " (skipped external editor `{ed}` for security; set manually in Settings)"
+                        )
+                    }
+                    (Some(ed), false) => {
+                        format!(
+                            "（出于安全保护已跳过外部编辑器 `{ed}`，如需使用请在设置中心手动配置）"
+                        )
+                    }
+                    (None, _) => String::new(),
+                };
                 self.status_notice = Some(if self.locale.is_en() {
                     format!(
-                        "Imported {} hotlist items and {} tabs from {}",
+                        "Imported {} hotlist items and {} tabs from {}{editor_note}",
                         report.hotlist_imported,
                         tabs_imported,
                         found.display()
                     )
                 } else {
                     format!(
-                        "已从 {} 导入 {} 项收藏热表、{} 个标签页配置",
+                        "已从 {} 导入 {} 项收藏热表、{} 个标签页配置{editor_note}",
                         found.display(),
                         report.hotlist_imported,
                         tabs_imported
@@ -1090,6 +1305,9 @@ impl SlufyWorkspace {
         } else {
             quote_shell_arg(&entry.name)
         };
+        if !self.config.show_command_bar {
+            self.cmdline_temp_open = true;
+        }
         self.cmdline_input.update(cx, |inp, cx| {
             let mut cur = inp.value().to_string();
             if !cur.is_empty() && !cur.ends_with(' ') {
@@ -1160,16 +1378,20 @@ impl SlufyWorkspace {
                 .background_executor()
                 .spawn(async move {
                     #[cfg(target_os = "windows")]
-                    let res = std::process::Command::new("cmd")
-                        .args(["/C", &expanded])
-                        .current_dir(&work_dir)
-                        .output();
+                    let mut cmd = {
+                        let mut c =
+                            std::process::Command::new(resolve_windows_system_exe("cmd.exe"));
+                        c.args(["/C", &expanded]).current_dir(&work_dir);
+                        c
+                    };
                     #[cfg(not(target_os = "windows"))]
-                    let res = std::process::Command::new("sh")
-                        .args(["-c", &expanded])
-                        .current_dir(&work_dir)
-                        .output();
-                    res
+                    let mut cmd = {
+                        let mut c = std::process::Command::new("/bin/sh");
+                        c.args(["-c", &expanded]).current_dir(&work_dir);
+                        c
+                    };
+                    configure_background_command(&mut cmd);
+                    run_command_bounded(&mut cmd, Duration::from_secs(30), 256 * 1024)
                 })
                 .await;
 
@@ -1359,7 +1581,11 @@ impl SlufyWorkspace {
         } else {
             src_tab.title()
         };
-        let format = ArchiveFormat::Zip;
+        let format = match self.config.archive_default_format {
+            ArchiveDefaultFormat::Zip => ArchiveFormat::Zip,
+            ArchiveDefaultFormat::SevenZ => ArchiveFormat::SevenZ,
+            ArchiveDefaultFormat::TarZst => ArchiveFormat::TarZstd,
+        };
         let initial_name = format!("{default_stem}.{}", format.default_extension());
         let locale = self.locale;
         let input = cx.new(|cx| {
@@ -1423,16 +1649,14 @@ impl SlufyWorkspace {
             .value()
             .trim()
             .to_string();
-        if raw_name.is_empty() {
-            self.status_notice = Some(
-                tr(
-                    self.locale,
-                    "压缩包文件名不能为空",
-                    "Archive filename cannot be empty",
-                )
-                .to_string(),
-            );
+        if let Err(reason) = validate_single_component_name(&raw_name) {
+            self.status_notice = Some(if self.locale.is_en() {
+                format!("Invalid archive filename `{raw_name}`: {reason}")
+            } else {
+                format!("非法的压缩包文件名 `{raw_name}`: {reason}")
+            });
             self.focus_pane(self.active_side, window, cx);
+            cx.notify();
             return;
         }
         let dest_archive = dialog.dest_dir.join(&raw_name);
@@ -2239,25 +2463,40 @@ impl SlufyWorkspace {
             });
             return;
         }
+        let max_preview_bytes =
+            (self.config.viewer_max_preview_mb.clamp(1, 512) as u64) * 1024 * 1024;
         let effective_path = if let Some(archive_path) = archive_ctx {
             let inner = target_path.to_string_lossy().into_owned();
-            match read_archive_entry_bytes(&archive_path, &inner, 16 * 1024 * 1024) {
+            let cap = max_preview_bytes.min(64 * 1024 * 1024) as usize;
+            match read_archive_entry_bytes(&archive_path, &inner, cap) {
                 Ok(bytes) => {
-                    let preview_dir = std::env::temp_dir().join("slufy_archive_preview");
-                    let _ = std::fs::create_dir_all(&preview_dir);
-                    let safe_name =
-                        name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
-                    let cached = preview_dir.join(safe_name);
-                    if let Err(err) = std::fs::write(&cached, bytes) {
-                        self.viewer = None;
-                        self.viewer_error = Some(if self.locale.is_en() {
-                            format!("Failed to write temp archive preview: {err}")
-                        } else {
-                            format!("写入归档临时预览文件失败: {err}")
-                        });
-                        return;
+                    if self.private_preview_dir.is_none() {
+                        self.private_preview_dir = PrivatePreviewDir::create();
                     }
-                    cached
+                    let Some(staging) = self.private_preview_dir.as_mut() else {
+                        self.viewer = None;
+                        self.viewer_error = Some(
+                            tr(
+                                self.locale,
+                                "无法创建私有归档预览目录",
+                                "Failed to create private archive preview directory",
+                            )
+                            .to_string(),
+                        );
+                        return;
+                    };
+                    match staging.write_preview_file(&name, &bytes) {
+                        Ok(cached) => cached,
+                        Err(err) => {
+                            self.viewer = None;
+                            self.viewer_error = Some(if self.locale.is_en() {
+                                format!("Failed to write temp archive preview: {err}")
+                            } else {
+                                format!("写入归档临时预览文件失败: {err}")
+                            });
+                            return;
+                        }
+                    }
                 }
                 Err(err) => {
                     self.viewer = None;
@@ -2273,6 +2512,22 @@ impl SlufyWorkspace {
             target_path
         };
 
+        if self.quick_view_open
+            && !self.lister_fullscreen
+            && let Ok(meta) = std::fs::metadata(&effective_path)
+            && meta.len() > max_preview_bytes
+        {
+            self.viewer = None;
+            let mb = self.config.viewer_max_preview_mb.max(1);
+            self.viewer_error = Some(if self.locale.is_en() {
+                format!(
+                    "File exceeds auto-preview limit ({mb} MB). Press F3 to open in standalone Lister."
+                )
+            } else {
+                format!("文件体积超过自动预览上限 ({mb} MB)，可按 F3 在独立查看器中映射打开")
+            });
+            return;
+        }
         if self
             .viewer
             .as_ref()
@@ -2280,8 +2535,9 @@ impl SlufyWorkspace {
         {
             return;
         }
-        match MappedViewer::open(&effective_path) {
-            Ok(mapped) => {
+        match MappedViewer::open_with_limit(&effective_path, max_preview_bytes) {
+            Ok(mut mapped) => {
+                mapped.wrap_enabled = self.config.viewer_word_wrap;
                 self.viewer = Some(mapped);
                 self.viewer_error = None;
                 self.viewer_top_row = 0;
@@ -2586,17 +2842,59 @@ impl SlufyWorkspace {
                 cx.notify();
             }
             CommandId::EXECUTE_DOS => {
-                let dir = self.active_pane().panel.tab().current_dir.clone();
-                match open_terminal_at(&dir) {
-                    Ok(()) => {
-                        self.status_notice = Some(if self.locale.is_en() {
-                            format!("Opened terminal at: {}", dir.display())
-                        } else {
-                            format!("已在终端打开目录: {}", dir.display())
-                        });
+                let src_tab = self.pane(side).panel.tab();
+                let dst_tab = self.pane(side.opposite()).panel.tab();
+                let dir = src_tab.current_dir.clone();
+                if let Some(tpl) = self
+                    .config
+                    .terminal_command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let macro_ctx = MacroContext {
+                        source_dir: dir.clone(),
+                        target_dir: dst_tab.current_dir.clone(),
+                        focused_name: src_tab
+                            .focused_entry()
+                            .filter(|e| e.kind != EntryKind::ParentDir)
+                            .map(|e| e.name.clone()),
+                        selected_names: src_tab
+                            .selected_or_focused_paths()
+                            .into_iter()
+                            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .collect(),
+                    };
+                    let argv = expand_command_argv(tpl, &macro_ctx);
+                    let display_cmd = argv.join(" ");
+                    match spawn_external_argv(&argv, &dir) {
+                        Ok(()) => {
+                            self.status_notice = Some(if self.locale.is_en() {
+                                format!("Launched terminal: {display_cmd}")
+                            } else {
+                                format!("已启动自定义终端: {display_cmd}")
+                            });
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(if self.locale.is_en() {
+                                format!("Failed to launch terminal `{display_cmd}`: {err}")
+                            } else {
+                                format!("启动自定义终端失败 `{display_cmd}`: {err}")
+                            });
+                        }
                     }
-                    Err(err) => {
-                        self.status_notice = Some(err.to_string());
+                } else {
+                    match open_terminal_at(&dir) {
+                        Ok(()) => {
+                            self.status_notice = Some(if self.locale.is_en() {
+                                format!("Opened terminal at: {}", dir.display())
+                            } else {
+                                format!("已在终端打开目录: {}", dir.display())
+                            });
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(err.to_string());
+                        }
                     }
                 }
                 self.restore_list_focus_if_idle(window, cx);
@@ -2676,6 +2974,9 @@ impl SlufyWorkspace {
                 cx.notify();
             }
             CommandId::FOCUS_CMDLINE => {
+                if !self.config.show_command_bar {
+                    self.cmdline_temp_open = true;
+                }
                 self.cmdline_input.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
@@ -2884,11 +3185,13 @@ impl SlufyWorkspace {
             }
             CommandId::SWITCH_NEXT_TAB => {
                 self.active_pane_mut().panel.switch_tab_offset(1);
+                self.return_locked_tab_to_root_if_configured(side);
                 self.sync_pane_inputs(side, window, cx);
                 self.focus_pane(side, window, cx);
             }
             CommandId::SWITCH_PREV_TAB => {
                 self.active_pane_mut().panel.switch_tab_offset(-1);
+                self.return_locked_tab_to_root_if_configured(side);
                 self.sync_pane_inputs(side, window, cx);
                 self.focus_pane(side, window, cx);
             }
@@ -3089,6 +3392,43 @@ impl SlufyWorkspace {
                             entry.name
                         )
                     });
+                } else if let Some(assoc_tpl) = self
+                    .config
+                    .file_association_for_path(&entry.full_path)
+                    .map(str::to_string)
+                {
+                    let src_dir = self.pane(side).panel.tab().current_dir.clone();
+                    let dst_dir = self.pane(side.opposite()).panel.tab().current_dir.clone();
+                    let uses_macro = assoc_tpl.contains("%N")
+                        || assoc_tpl.contains("%P")
+                        || assoc_tpl.contains("%S");
+                    let macro_ctx = MacroContext {
+                        source_dir: src_dir.clone(),
+                        target_dir: dst_dir,
+                        focused_name: Some(entry.name.clone()),
+                        selected_names: vec![entry.name.clone()],
+                    };
+                    let mut argv = expand_command_argv(&assoc_tpl, &macro_ctx);
+                    if !uses_macro {
+                        argv.push(entry.full_path.to_string_lossy().into_owned());
+                    }
+                    let display_cmd = argv.join(" ");
+                    match spawn_external_argv(&argv, &src_dir) {
+                        Ok(()) => {
+                            self.status_notice = Some(if self.locale.is_en() {
+                                format!("Opened `{}` with `{assoc_tpl}`", entry.name)
+                            } else {
+                                format!("已使用关联程序 `{assoc_tpl}` 打开: {}", entry.name)
+                            });
+                        }
+                        Err(err) => {
+                            self.status_notice = Some(if self.locale.is_en() {
+                                format!("Failed to launch `{display_cmd}`: {err}")
+                            } else {
+                                format!("启动关联程序失败 `{display_cmd}`: {err}")
+                            });
+                        }
+                    }
                 } else if is_browsable_archive(&entry.full_path) {
                     self.enter_archive_on_side(side, entry.full_path, String::new(), window, cx);
                     return;
@@ -3405,6 +3745,26 @@ impl SlufyWorkspace {
         self.inline_rename = None;
         self.new_entry = None;
         self.palette_open = false;
+        self.drive_popover = None;
+
+        if matches!(kind, TransferKind::Copy | TransferKind::Move) && !self.config.confirm_copy_move
+        {
+            let dest = default_dest.or_else(|| {
+                Some(
+                    self.pane(self.active_side.opposite())
+                        .panel
+                        .tab()
+                        .current_dir
+                        .clone(),
+                )
+            });
+            self.start_background_transfer(kind, sources, dest, window, cx);
+            return;
+        }
+        if kind == TransferKind::DeleteTrash && !self.config.confirm_trash_delete {
+            self.start_background_transfer(TransferKind::DeleteTrash, sources, None, window, cx);
+            return;
+        }
 
         let focus_handle = cx.focus_handle();
         let locale = self.locale;
@@ -3492,6 +3852,10 @@ impl SlufyWorkspace {
             cx.notify();
             return;
         }
+        self.last_copy_verify_targets = match (kind, dest_dir.as_ref()) {
+            (TransferKind::Copy, Some(dest)) => Some((sources.clone(), dest.clone())),
+            _ => None,
+        };
         let handle = match kind {
             TransferKind::Copy => {
                 let Some(dest) = dest_dir else {
@@ -3538,6 +3902,26 @@ impl SlufyWorkspace {
                                         got_update = true;
                                     }
                                     Ok(TransferEvent::Conflict { req, reply_tx }) => {
+                                        let auto_choice = match ws.config.default_conflict_policy {
+                                            DefaultConflictPolicy::Ask => None,
+                                            DefaultConflictPolicy::Skip => {
+                                                Some(ConflictChoice::Skip)
+                                            }
+                                            DefaultConflictPolicy::OverwriteOlder => {
+                                                Some(ConflictChoice::OverwriteIfNewer)
+                                            }
+                                            DefaultConflictPolicy::AutoRename => {
+                                                Some(ConflictChoice::AutoRename)
+                                            }
+                                        };
+                                        if let Some(choice) = auto_choice {
+                                            let _ = reply_tx.send(ConflictReply {
+                                                choice,
+                                                apply_to_all: true,
+                                            });
+                                            got_update = true;
+                                            continue;
+                                        }
                                         incoming_conflict = Some((req, reply_tx));
                                         got_update = true;
                                         break;
@@ -3594,6 +3978,7 @@ impl SlufyWorkspace {
             progress: initial_progress,
             handle: Some(handle),
             conflict: None,
+            collapsed: false,
             _task: Some(poll_task),
         });
         cx.notify();
@@ -3620,7 +4005,45 @@ impl SlufyWorkspace {
         let is_en = self.locale.is_en();
         let op = summary.kind.label_for(is_en);
         let bytes_part = if summary.transferred_bytes > 0 {
-            format!(" ({})", format_bytes(summary.transferred_bytes))
+            format!(" ({})", self.format_size_bytes(summary.transferred_bytes))
+        } else {
+            String::new()
+        };
+        let verify_targets = self.last_copy_verify_targets.take();
+        let verify_part = if summary.kind == TransferKind::Copy
+            && self.config.verify_hash_after_copy
+            && !summary.cancelled
+            && summary.errors.is_empty()
+            && let Some((srcs, dst_dir)) = verify_targets
+        {
+            let mut checked = 0usize;
+            let mut mismatch = false;
+            for src in srcs.iter().filter(|p| p.is_file()).take(32) {
+                if let Some(fname) = src.file_name() {
+                    let dst = dst_dir.join(fname);
+                    if dst.is_file() {
+                        checked += 1;
+                        let h1 = compute_file_checksum(src, ChecksumAlgorithm::Blake3).ok();
+                        let h2 = compute_file_checksum(&dst, ChecksumAlgorithm::Blake3).ok();
+                        if h1.is_none() || h1 != h2 {
+                            mismatch = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if mismatch {
+                tr(
+                    self.locale,
+                    " · BLAKE3 哈希校验发现不一致！",
+                    " · BLAKE3 hash mismatch detected!",
+                )
+                .to_string()
+            } else if checked > 0 {
+                tr(self.locale, " · BLAKE3 校验通过", " · BLAKE3 verified").to_string()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -3664,12 +4087,12 @@ impl SlufyWorkspace {
         } else {
             Some(if is_en {
                 format!(
-                    "{op} completed: {} item(s){bytes_part}{skip_part}",
+                    "{op} completed: {} item(s){bytes_part}{skip_part}{verify_part}",
                     summary.completed_items
                 )
             } else {
                 format!(
-                    "{op}完成：{} 项{bytes_part}{skip_part}",
+                    "{op}完成：{} 项{bytes_part}{skip_part}{verify_part}",
                     summary.completed_items
                 )
             })
@@ -3911,6 +4334,8 @@ impl SlufyWorkspace {
 
     pub(crate) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_open = !self.palette_open;
+        self.drive_popover = None;
+        self.nav_overlay = None;
         if self.palette_open {
             self.palette_cursor = 0;
             let input = self.palette_input.clone();
@@ -3922,22 +4347,122 @@ impl SlufyWorkspace {
         cx.notify();
     }
 
-    fn filtered_palette_commands(&mut self, cx: &App) -> Vec<&'static CommandDef> {
+    fn build_palette_entries(q: &str, show_perf: bool, matcher: &mut Matcher) -> Vec<PaletteEntry> {
+        let q_lower = q.trim().to_ascii_lowercase();
+        let quick_defs: &[(QuickPaletteToggle, &[&str])] = &[
+            (
+                QuickPaletteToggle::UnifiedSidebar,
+                &[
+                    "切换左侧统一导航栏",
+                    "toggle unified left sidebar",
+                    "侧边栏",
+                    "sidebar",
+                    "panel",
+                ],
+            ),
+            (
+                QuickPaletteToggle::FnKeyBar,
+                &[
+                    "切换底部功能键提示条",
+                    "toggle function key bar",
+                    "功能键",
+                    "fn",
+                    "f2",
+                    "f5",
+                    "bottom",
+                ],
+            ),
+            (
+                QuickPaletteToggle::RowDensity,
+                &[
+                    "切换文件列表行高密度",
+                    "cycle row height density",
+                    "行高",
+                    "密度",
+                    "density",
+                    "24px",
+                    "30px",
+                    "36px",
+                ],
+            ),
+            (
+                QuickPaletteToggle::CommandBar,
+                &[
+                    "切换底部终端命令行栏",
+                    "toggle terminal command bar",
+                    "命令行",
+                    "终端",
+                    "cmdline",
+                    "terminal",
+                ],
+            ),
+        ];
+
+        let mut entries = Vec::new();
+        for &(toggle, keywords) in quick_defs {
+            if q_lower.is_empty()
+                || keywords
+                    .iter()
+                    .any(|kw| kw.to_ascii_lowercase().contains(&q_lower))
+            {
+                entries.push(PaletteEntry::QuickToggle(toggle));
+            }
+        }
+        for cmd in filter_commands(q, matcher) {
+            if !show_perf && cmd.id == CommandId::TOGGLE_BENCH_100K && q_lower.is_empty() {
+                continue;
+            }
+            entries.push(PaletteEntry::Command(cmd));
+        }
+        entries
+    }
+
+    fn filtered_palette_entries(&mut self, cx: &App) -> Vec<PaletteEntry> {
         let q = self.palette_input.read(cx).value().to_string();
-        filter_commands(&q, &mut self.palette_matcher)
+        Self::build_palette_entries(&q, self.config.show_perf_metrics, &mut self.palette_matcher)
+    }
+
+    fn execute_palette_entry(
+        &mut self,
+        entry: PaletteEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_open = false;
+        self.focus_pane(self.active_side, window, cx);
+        match entry {
+            PaletteEntry::QuickToggle(QuickPaletteToggle::UnifiedSidebar) => {
+                self.toggle_unified_sidebar(window, cx);
+            }
+            PaletteEntry::QuickToggle(QuickPaletteToggle::FnKeyBar) => {
+                self.toggle_fn_key_bar(window, cx);
+            }
+            PaletteEntry::QuickToggle(QuickPaletteToggle::RowDensity) => {
+                self.cycle_row_density(window, cx);
+            }
+            PaletteEntry::QuickToggle(QuickPaletteToggle::CommandBar) => {
+                self.toggle_transient_cmdline(window, cx);
+            }
+            PaletteEntry::Command(cmd) => {
+                self.execute_command(cmd.id, window, cx);
+            }
+        }
     }
 
     fn confirm_palette_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cmds = self.filtered_palette_commands(cx);
-        let chosen = cmds.get(self.palette_cursor).map(|c| c.id);
-        self.palette_open = false;
-        self.focus_pane(self.active_side, window, cx);
-        if let Some(id) = chosen {
-            self.execute_command(id, window, cx);
+        let entries = self.filtered_palette_entries(cx);
+        if let Some(&chosen) = entries.get(self.palette_cursor) {
+            self.execute_palette_entry(chosen, window, cx);
+        } else {
+            self.palette_open = false;
+            self.focus_pane(self.active_side, window, cx);
         }
     }
 
     pub fn apply_demo_mode(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ftp_profiles.is_empty() {
+            self.ftp_profiles = FtpProfile::sample_profiles();
+        }
         match mode {
             "bench-100k" => {
                 self.execute_command(CommandId::TOGGLE_BENCH_100K, window, cx);
@@ -4063,11 +4588,12 @@ impl SlufyWorkspace {
                         apply_to_all: false,
                         focus_handle,
                     }),
+                    collapsed: false,
                     _task: None,
                 });
                 cx.notify();
             }
-            "progress" => {
+            "progress" | "transfer-toast" => {
                 self.active_transfer = Some(ActiveTransfer {
                     progress: TransferProgress {
                         kind: TransferKind::Copy,
@@ -4080,6 +4606,7 @@ impl SlufyWorkspace {
                     },
                     handle: None,
                     conflict: None,
+                    collapsed: false,
                     _task: None,
                 });
                 cx.notify();
@@ -4366,7 +4893,17 @@ impl SlufyWorkspace {
                 cx.notify();
             }
             "settings" => {
+                self.config.confirm_copy_move = false;
                 self.open_settings_modal(window, cx);
+            }
+            "settings-keymap" => {
+                self.config.set_custom_shortcut("cm_Config", "Ctrl+Shift+S");
+                apply_custom_key_bindings(&self.config.custom_shortcuts, cx);
+                self.open_settings_modal(window, cx);
+                if let Some(m) = &mut self.settings_modal {
+                    m.category = SettingsCategory::Keymap;
+                }
+                cx.notify();
             }
             "ftp" => {
                 self.credential_vault
@@ -4420,8 +4957,8 @@ impl SlufyWorkspace {
             inp.set_placeholder(
                 tr(
                     locale,
-                    "搜索命令名称、cm_* 编号或快捷键…",
-                    "Search commands, cm_* IDs, or shortcuts…",
+                    "搜索命令、快捷键或直接切换界面设置…",
+                    "Search commands, shortcuts, or toggle UI settings…",
                 ),
                 window,
                 cx,
@@ -4434,20 +4971,8 @@ impl SlufyWorkspace {
             inp.set_placeholder(tr(locale, "查看器内查找…", "Find in viewer…"), window, cx)
         });
         if let Some(m) = &self.settings_modal {
-            #[cfg(target_os = "macos")]
-            let editor_ph = tr(
-                locale,
-                "例如 code、zed 或 open -a TextEdit（留空使用系统默认）",
-                "e.g. code, zed, or open -a TextEdit (empty = system default)",
-            );
-            #[cfg(not(target_os = "macos"))]
-            let editor_ph = tr(
-                locale,
-                "例如 code、zed 或 notepad（留空使用系统默认）",
-                "e.g. code, zed, or notepad (empty = system default)",
-            );
-            m.editor_input
-                .update(cx, |inp, cx| inp.set_placeholder(editor_ph, window, cx));
+            m.sync_locale_placeholders(locale, window, cx);
+            m.refresh_inputs_from_config(&self.config, window, cx);
         }
         #[cfg(target_os = "macos")]
         sync_macos_menus(locale, cx);
@@ -4755,11 +5280,31 @@ impl SlufyWorkspace {
     }
 
     pub(crate) fn open_ftp_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_ftp_modal_for_profile(0, window, cx);
+    }
+
+    pub(crate) fn open_ftp_modal_for_profile(
+        &mut self,
+        profile_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_idx = profile_ix.min(self.ftp_profiles.len().saturating_sub(1));
         let first = self
             .ftp_profiles
-            .first()
+            .get(selected_idx)
             .cloned()
-            .unwrap_or_else(|| FtpProfile::sample_profiles().remove(0));
+            .unwrap_or_else(|| FtpProfile {
+                id: "custom-ftp".to_string(),
+                name: String::new(),
+                host: String::new(),
+                port: 21,
+                username: String::new(),
+                use_tls: true,
+                passive_mode: self.config.ftp_passive_default,
+                initial_dir: "/".to_string(),
+            });
+        let passive_default = self.config.ftp_passive_default;
         let locale = self.locale;
         let host_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -4794,17 +5339,31 @@ impl SlufyWorkspace {
         });
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let timeout_s = self.config.ftp_timeout_secs.max(1);
+        let status_msg = Some(if locale.is_en() {
+            format!(
+                "Default PASV: {} · Connection timeout: {}s",
+                if passive_default { "ON" } else { "OFF" },
+                timeout_s
+            )
+        } else {
+            format!(
+                "默认被动模式: {} · 连接超时: {} 秒",
+                if passive_default { "开启" } else { "关闭" },
+                timeout_s
+            )
+        });
         self.ftp_modal = Some(FtpModalState {
             profiles: self.ftp_profiles.clone(),
-            selected_idx: 0,
+            selected_idx,
             host_input,
             port_input,
             user_input,
             pass_input,
             dir_input,
             use_tls: first.use_tls,
-            passive_mode: first.passive_mode,
-            status_msg: None,
+            passive_mode: passive_default,
+            status_msg,
             focus_handle,
         });
         cx.notify();
@@ -4859,7 +5418,7 @@ impl SlufyWorkspace {
             .parse::<u16>()
             .unwrap_or(21);
         let username = m.user_input.read(cx).value().trim().to_string();
-        let password = m.pass_input.read(cx).value().to_string();
+        let password = Zeroizing::new(m.pass_input.read(cx).value().to_string());
         let remote_dir = m.dir_input.read(cx).value().trim().to_string();
         let remote_dir = if remote_dir.is_empty() {
             "/".to_string()
@@ -4878,68 +5437,90 @@ impl SlufyWorkspace {
         };
         if !password.is_empty() {
             self.credential_vault
-                .store_secret(&profile.id, password.clone());
+                .store_secret(&profile.id, password.as_str().to_string());
             m.pass_input
                 .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
         }
-        let secret = self
-            .credential_vault
-            .get_secret(&profile.id)
-            .unwrap_or(&password)
-            .to_string();
-        let vfs = FtpVfs::new(profile, secret);
+        let secret = Zeroizing::new(
+            self.credential_vault
+                .get_secret(&profile.id)
+                .unwrap_or(password.as_str())
+                .to_string(),
+        );
+        let timeout_dur = Duration::from_secs(self.config.ftp_timeout_secs.clamp(1, 300) as u64);
+        let vfs = FtpVfs::new(profile, secret.as_str().to_string()).with_timeout(timeout_dur);
         let loc = slufy_vfs::VfsLocation::RemoteFtp {
             host: host.clone(),
             port,
             remote_dir: remote_dir.clone(),
         };
-        use slufy_vfs::VirtualFileSystem as _;
-        match vfs.list_dir(&loc) {
-            Ok(vfs_entries) => {
-                let entries: Vec<DirEntry> = vfs_entries
-                    .into_iter()
-                    .map(|e| {
-                        DirEntry::from_virtual(
-                            e.name,
-                            e.full_path,
-                            e.is_dir,
-                            e.size,
-                            e.modified_epoch,
-                        )
-                    })
-                    .collect();
-                let side = self.active_side;
-                let mode = VirtualPaneMode::RemoteFtp {
-                    label: format!("{host}:{port}"),
-                    host: host.clone(),
-                    port,
-                    remote_dir,
-                };
-                self.pane_mut(side)
-                    .panel
-                    .with_active_tab(|tab, matcher, sc| {
-                        tab.load_virtual_entries(mode, entries, matcher, sc)
-                    });
-                self.ftp_modal = None;
-                self.status_notice = Some(if self.locale.is_en() {
-                    format!("Connected to FTP site {host}:{port}")
-                } else {
-                    format!("已连接 FTP 站点 {host}:{port}")
-                });
-                self.focus_pane(side, window, cx);
-            }
-            Err(err) => {
-                let is_en = self.locale.is_en();
-                if let Some(m) = &mut self.ftp_modal {
-                    m.status_msg = Some(if is_en {
-                        format!("Connection failed: {err}")
-                    } else {
-                        format!("连接失败: {err}")
-                    });
-                }
-                cx.notify();
-            }
+        if let Some(m) = &mut self.ftp_modal {
+            m.status_msg = Some(if self.locale.is_en() {
+                format!("Connecting to {host}:{port}…")
+            } else {
+                format!("正在连接 {host}:{port}…")
+            });
         }
+        cx.notify();
+
+        cx.spawn_in(window, async move |weak, cx| {
+            let list_res = cx
+                .background_executor()
+                .spawn(async move {
+                    use slufy_vfs::VirtualFileSystem as _;
+                    vfs.list_dir(&loc)
+                })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |this, cx| match list_res {
+                    Ok(vfs_entries) => {
+                        let entries: Vec<DirEntry> = vfs_entries
+                            .into_iter()
+                            .map(|e| {
+                                DirEntry::from_virtual(
+                                    e.name,
+                                    e.full_path,
+                                    e.is_dir,
+                                    e.size,
+                                    e.modified_epoch,
+                                )
+                            })
+                            .collect();
+                        let side = this.active_side;
+                        let mode = VirtualPaneMode::RemoteFtp {
+                            label: format!("{host}:{port}"),
+                            host: host.clone(),
+                            port,
+                            remote_dir,
+                        };
+                        this.pane_mut(side)
+                            .panel
+                            .with_active_tab(|tab, matcher, sc| {
+                                tab.load_virtual_entries(mode, entries, matcher, sc)
+                            });
+                        this.ftp_modal = None;
+                        this.status_notice = Some(if this.locale.is_en() {
+                            format!("Connected to FTP site {host}:{port}")
+                        } else {
+                            format!("已连接 FTP 站点 {host}:{port}")
+                        });
+                        this.focus_pane(side, window, cx);
+                    }
+                    Err(err) => {
+                        let is_en = this.locale.is_en();
+                        if let Some(m) = &mut this.ftp_modal {
+                            m.status_msg = Some(if is_en {
+                                format!("Connection failed: {err}")
+                            } else {
+                                format!("连接失败: {err}")
+                            });
+                        }
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn close_ftp_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5029,7 +5610,10 @@ impl SlufyWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Ok(mapped) = MappedViewer::open(path) {
+        let max_preview_bytes =
+            (self.config.viewer_max_preview_mb.clamp(1, 512) as u64) * 1024 * 1024;
+        if let Ok(mut mapped) = MappedViewer::open_with_limit(path, max_preview_bytes) {
+            mapped.wrap_enabled = self.config.viewer_word_wrap;
             self.viewer = Some(mapped);
             self.viewer_error = None;
             self.lister_fullscreen = true;
@@ -5180,6 +5764,62 @@ impl SlufyWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(tpl) = self
+            .config
+            .diff_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let src_dir = left_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.left.panel.tab().current_dir.clone());
+            let dst_dir = right_path
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.right.panel.tab().current_dir.clone());
+            let uses_macro = tpl.contains("%N")
+                || tpl.contains("%P")
+                || tpl.contains("%T")
+                || tpl.contains("%S");
+            let macro_ctx = MacroContext {
+                source_dir: src_dir.clone(),
+                target_dir: dst_dir,
+                focused_name: left_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned()),
+                selected_names: vec![
+                    left_path.to_string_lossy().into_owned(),
+                    right_path.to_string_lossy().into_owned(),
+                ],
+            };
+            let mut argv = expand_command_argv(tpl, &macro_ctx);
+            if !uses_macro {
+                argv.push(left_path.to_string_lossy().into_owned());
+                argv.push(right_path.to_string_lossy().into_owned());
+            }
+            let display_cmd = argv.join(" ");
+            match spawn_external_argv(&argv, &src_dir) {
+                Ok(()) => {
+                    self.status_notice = Some(if self.locale.is_en() {
+                        format!("Launched external diff tool: {display_cmd}")
+                    } else {
+                        format!("已启动外部文件对比工具: {display_cmd}")
+                    });
+                }
+                Err(err) => {
+                    self.status_notice = Some(if self.locale.is_en() {
+                        format!("Failed to launch external diff `{display_cmd}`: {err}")
+                    } else {
+                        format!("启动外部对比工具失败 `{display_cmd}`: {err}")
+                    });
+                }
+            }
+            self.restore_list_focus_if_idle(window, cx);
+            cx.notify();
+            return;
+        }
         let text_diff = match compare_text_files(&left_path, &right_path) {
             Ok(d) => d,
             Err(err) => {
@@ -5560,48 +6200,13 @@ impl SlufyWorkspace {
     }
 
     pub(crate) fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ed_val = self.config.editor_command.clone().unwrap_or_default();
-        let ig_val = self.config.ignore_patterns.join(", ");
-        let locale = self.locale;
-        #[cfg(target_os = "macos")]
-        let editor_ph = tr(
-            locale,
-            "例如 code、zed 或 open -a TextEdit（留空使用系统默认）",
-            "e.g. code, zed, or open -a TextEdit (empty = system default)",
-        );
-        #[cfg(not(target_os = "macos"))]
-        let editor_ph = tr(
-            locale,
-            "例如 code、zed 或 notepad（留空使用系统默认）",
-            "e.g. code, zed, or notepad (empty = system default)",
-        );
-        let editor_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(ed_val)
-                .placeholder(editor_ph)
-        });
-        let ignore_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(ig_val)
-                .placeholder(".git, target, node_modules")
-        });
-        let focus_handle = cx.focus_handle();
-        focus_handle.focus(window, cx);
-        self.settings_modal = Some(SettingsModalState {
-            tab: SettingsTab::Appearance,
-            editor_input,
-            ignore_input,
-            shortcuts_scroll: UniformListScrollHandle::default(),
-            focus_handle,
-        });
+        self.palette_open = false;
+        self.nav_overlay = None;
+        self.drive_popover = None;
+        let state = SettingsModalState::new(&self.config, self.locale, window, cx);
+        state.focus_handle.focus(window, cx);
+        self.settings_modal = Some(state);
         cx.notify();
-    }
-
-    pub(crate) fn set_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if let Some(m) = &mut self.settings_modal {
-            m.tab = tab;
-            cx.notify();
-        }
     }
 
     pub(crate) fn set_theme_preference(
@@ -5611,9 +6216,15 @@ impl SlufyWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.config.theme = pref;
-        let mode = match pref {
-            ThemePreference::Light => ThemeMode::Light,
-            ThemePreference::Dark | ThemePreference::System => ThemeMode::Dark,
+        let is_dark = match pref {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => detect_system_dark_mode(),
+        };
+        let mode = if is_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
         };
         Theme::change(mode, Some(window), cx);
         Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
@@ -5638,77 +6249,579 @@ impl SlufyWorkspace {
         cx.notify();
     }
 
+    pub(crate) fn apply_panel_config_to_all_tabs(&mut self) {
+        let fm = config_filter_to_core(self.config.filter_match_mode);
+        self.left
+            .panel
+            .set_list_options(self.config.dirs_first, self.config.natural_sort, fm);
+        self.right
+            .panel
+            .set_list_options(self.config.dirs_first, self.config.natural_sort, fm);
+    }
+
+    pub(crate) fn return_locked_tab_to_root_if_configured(&mut self, side: PanelSide) {
+        if !self.config.locked_tab_auto_return_root {
+            return;
+        }
+        let reset_root = {
+            let tab = self.pane(side).panel.tab();
+            if tab.locked {
+                tab.locked_root
+                    .clone()
+                    .filter(|r| r != &tab.current_dir && r.is_dir())
+            } else {
+                None
+            }
+        };
+        if let Some(root) = reset_root {
+            self.pane_mut(side)
+                .panel
+                .with_active_tab(|tab, m, s| tab.navigate_to(root, m, s));
+        }
+    }
+
+    pub(crate) fn handle_settings_event(
+        &mut self,
+        ev: SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            SettingsEvent::SelectCategory(cat) => {
+                if let Some(m) = &mut self.settings_modal {
+                    m.category = cat;
+                    m.recording_cmd = None;
+                    cx.notify();
+                }
+            }
+            SettingsEvent::MutateConfig(mutate) => {
+                let prev_theme = self.config.theme;
+                let prev_locale = self.config.locale.clone();
+                let prev_hidden = self.config.show_hidden_default;
+                let prev_dirs_first = self.config.dirs_first;
+                let prev_natural = self.config.natural_sort;
+                let prev_filter = self.config.filter_match_mode;
+                let prev_wrap = self.config.viewer_word_wrap;
+                let prev_speed = self.config.transfer_speed_limit_kbps;
+
+                mutate(&mut self.config);
+
+                if self.config.theme != prev_theme {
+                    self.set_theme_preference(self.config.theme, window, cx);
+                }
+                if self.config.locale != prev_locale {
+                    let next_loc = Locale::from_code(&self.config.locale);
+                    self.set_locale_preference(next_loc, window, cx);
+                }
+                if self.config.show_hidden_default != prev_hidden {
+                    let show = self.config.show_hidden_default;
+                    for pane in [&mut self.left, &mut self.right] {
+                        pane.panel.with_active_tab(|tab, m, s| {
+                            tab.show_hidden = show;
+                            tab.rebuild_visible(m, s);
+                        });
+                    }
+                }
+                if self.config.dirs_first != prev_dirs_first
+                    || self.config.natural_sort != prev_natural
+                    || self.config.filter_match_mode != prev_filter
+                {
+                    self.apply_panel_config_to_all_tabs();
+                }
+                if self.config.viewer_word_wrap != prev_wrap
+                    && let Some(v) = &mut self.viewer
+                {
+                    v.wrap_enabled = self.config.viewer_word_wrap;
+                }
+                if self.config.transfer_speed_limit_kbps != prev_speed {
+                    self.transfer_queue.speed_limit_kbps = (self.config.transfer_speed_limit_kbps
+                        > 0)
+                    .then_some(self.config.transfer_speed_limit_kbps as u64);
+                }
+                if self.config.show_command_bar {
+                    self.cmdline_temp_open = false;
+                }
+                self.save_config_if_enabled(cx);
+                cx.notify();
+            }
+            SettingsEvent::SyncTextInputs => {
+                let changed = self
+                    .settings_modal
+                    .as_ref()
+                    .is_some_and(|m| m.sync_inputs_into_config(&mut self.config, cx));
+                if changed {
+                    self.transfer_queue.speed_limit_kbps = (self.config.transfer_speed_limit_kbps
+                        > 0)
+                    .then_some(self.config.transfer_speed_limit_kbps as u64);
+                    self.save_config_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::ResetAllDefaults => {
+                let preserved_left_tabs = self.config.left_tabs.clone();
+                let preserved_right_tabs = self.config.right_tabs.clone();
+                let preserved_left_active = self.config.left_active_tab;
+                let preserved_right_active = self.config.right_active_tab;
+                let preserved_hotlist = self.config.hotlist.clone();
+                let preserved_recent = self.config.recent_dirs.clone();
+
+                let mut reset = SlufyConfig {
+                    left_tabs: preserved_left_tabs,
+                    right_tabs: preserved_right_tabs,
+                    left_active_tab: preserved_left_active,
+                    right_active_tab: preserved_right_active,
+                    recent_dirs: preserved_recent,
+                    ..SlufyConfig::default()
+                };
+                if !preserved_hotlist.is_empty() {
+                    reset.hotlist = preserved_hotlist;
+                }
+                self.config = reset;
+
+                self.vertical_split = self.config.vertical_split;
+                self.dir_tree_open = self.config.show_dir_tree;
+                self.thumbnail_mode = self.config.thumbnail_mode;
+                self.cmdline_temp_open = false;
+                self.transfer_queue.speed_limit_kbps = None;
+                self.apply_panel_config_to_all_tabs();
+                for pane in [&mut self.left, &mut self.right] {
+                    pane.panel.with_active_tab(|tab, m, s| {
+                        tab.show_hidden = true;
+                        tab.rebuild_visible(m, s);
+                    });
+                }
+                apply_custom_key_bindings(&self.config.custom_shortcuts, cx);
+                let next_loc = Locale::from_code(&self.config.locale);
+                self.locale = next_loc;
+                self.sync_locale_placeholders(window, cx);
+                self.set_theme_preference(self.config.theme, window, cx);
+                if let Some(m) = &mut self.settings_modal {
+                    m.recording_cmd = None;
+                    m.keymap_feedback = None;
+                    m.refresh_inputs_from_config(&self.config, window, cx);
+                }
+                self.status_notice = Some(
+                    tr(
+                        self.locale,
+                        "已将全部设置项恢复为出厂默认值",
+                        "Restored all settings to factory defaults",
+                    )
+                    .to_string(),
+                );
+                self.save_config_if_enabled(cx);
+                cx.notify();
+            }
+            SettingsEvent::OpenConfigToml => {
+                if let Some(parent) = self.config_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = self.config.save_to_path(&self.config_path);
+                match open_with_configured_editor(
+                    &self.config_path,
+                    self.config.editor_command.as_deref(),
+                ) {
+                    Ok(()) => {
+                        self.status_notice = Some(if self.locale.is_en() {
+                            format!("Opened config file: {}", self.config_path.display())
+                        } else {
+                            format!("已打开配置文件: {}", self.config_path.display())
+                        });
+                    }
+                    Err(err) => {
+                        self.status_notice = Some(if self.locale.is_en() {
+                            format!("Failed to open config.toml: {err}")
+                        } else {
+                            format!("打开 config.toml 失败: {err}")
+                        });
+                    }
+                }
+                cx.notify();
+            }
+            SettingsEvent::OpenConfigDir => {
+                self.open_config_directory(cx);
+            }
+            SettingsEvent::ImportWincmdIni => {
+                self.import_default_wincmd_ini(window, cx);
+            }
+            SettingsEvent::AddIgnoreFromInput => {
+                let raw = self
+                    .settings_modal
+                    .as_ref()
+                    .map(|m| m.ignore_tag_input.read(cx).value().to_string())
+                    .unwrap_or_default();
+                let mut added = false;
+                for token in raw.split([',', ';']) {
+                    let pat = token.trim();
+                    if !pat.is_empty() && !self.config.ignore_patterns.iter().any(|p| p == pat) {
+                        self.config.ignore_patterns.push(pat.to_string());
+                        added = true;
+                    }
+                }
+                if let Some(m) = &self.settings_modal {
+                    m.ignore_tag_input
+                        .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                }
+                if added {
+                    self.save_config_if_enabled(cx);
+                }
+                cx.notify();
+            }
+            SettingsEvent::AddIgnorePreset(pattern) => {
+                if !self.config.ignore_patterns.iter().any(|p| p == pattern) {
+                    self.config.ignore_patterns.push(pattern.to_string());
+                    self.save_config_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::RemoveIgnorePattern(pattern) => {
+                let before = self.config.ignore_patterns.len();
+                self.config.ignore_patterns.retain(|p| p != &pattern);
+                if self.config.ignore_patterns.len() != before {
+                    self.save_config_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::AddFileAssocFromInputs => {
+                let (ext, cmd) = self
+                    .settings_modal
+                    .as_ref()
+                    .map(|m| {
+                        (
+                            m.assoc_ext_input.read(cx).value().to_string(),
+                            m.assoc_cmd_input.read(cx).value().to_string(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if self.config.set_file_association(&ext, cmd) {
+                    if let Some(m) = &self.settings_modal {
+                        m.assoc_ext_input
+                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                        m.assoc_cmd_input
+                            .update(cx, |inp, cx| inp.set_value(String::new(), window, cx));
+                    }
+                    self.save_config_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::RemoveFileAssoc(ext) => {
+                if self.config.remove_file_association(&ext) {
+                    self.save_config_if_enabled(cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::ApplyEditorPreset(preset) => {
+                self.config.editor_command =
+                    (!preset.trim().is_empty()).then(|| preset.trim().to_string());
+                if let Some(m) = &self.settings_modal {
+                    m.refresh_inputs_from_config(&self.config, window, cx);
+                }
+                self.save_config_if_enabled(cx);
+                cx.notify();
+            }
+            SettingsEvent::ApplyTerminalPreset(preset) => {
+                self.config.terminal_command =
+                    (!preset.trim().is_empty()).then(|| preset.trim().to_string());
+                if let Some(m) = &self.settings_modal {
+                    m.refresh_inputs_from_config(&self.config, window, cx);
+                }
+                self.save_config_if_enabled(cx);
+                cx.notify();
+            }
+            SettingsEvent::StartRecordingKey(id) => {
+                if let Some(m) = &mut self.settings_modal {
+                    m.recording_cmd = Some(id);
+                    m.keymap_feedback = None;
+                    m.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+            }
+            SettingsEvent::CancelRecordingKey => {
+                if let Some(m) = &mut self.settings_modal {
+                    m.recording_cmd = None;
+                    cx.notify();
+                }
+            }
+            SettingsEvent::CommitRecordedKey { id, chord } => {
+                let is_en = self.locale.is_en();
+                let platform = ShortcutPlatform::current();
+                if let Some(conflict_cmd) =
+                    find_shortcut_conflict(id, &chord, platform, &self.config.custom_shortcuts)
+                {
+                    let conflict_title = conflict_cmd.title_for(is_en);
+                    let msg = if is_en {
+                        format!(
+                            "Shortcut `{chord}` conflicts with \"{conflict_title}\" — choose another key or reset \"{conflict_title}\" first."
+                        )
+                    } else {
+                        format!(
+                            "快捷键 `{chord}` 与“{conflict_title}”冲突，请换用其他按键或先重置该命令"
+                        )
+                    };
+                    if let Some(m) = &mut self.settings_modal {
+                        m.recording_cmd = None;
+                        m.keymap_feedback = Some((true, msg));
+                    }
+                    cx.notify();
+                    return;
+                }
+
+                let code_and_title = builtin_commands()
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| (c.code, c.title_for(is_en)));
+                if let Some((code, title)) = code_and_title {
+                    self.config.set_custom_shortcut(code, chord.clone());
+                    apply_custom_key_bindings(&self.config.custom_shortcuts, cx);
+                    self.save_config_if_enabled(cx);
+                    let msg = if is_en {
+                        format!("Bound `{chord}` to \"{title}\"")
+                    } else {
+                        format!("已将 `{chord}` 绑定至“{title}”")
+                    };
+                    if let Some(m) = &mut self.settings_modal {
+                        m.recording_cmd = None;
+                        m.keymap_feedback = Some((false, msg));
+                    }
+                }
+                cx.notify();
+            }
+            SettingsEvent::ResetKey(id) => {
+                let is_en = self.locale.is_en();
+                if let Some(cmd) = builtin_commands().iter().find(|c| c.id == id) {
+                    self.config.remove_custom_shortcut(cmd.code);
+                    apply_custom_key_bindings(&self.config.custom_shortcuts, cx);
+                    self.save_config_if_enabled(cx);
+                    let title = cmd.title_for(is_en);
+                    let msg = if is_en {
+                        format!("Restored default shortcut for \"{title}\"")
+                    } else {
+                        format!("已恢复“{title}”的默认快捷键")
+                    };
+                    if let Some(m) = &mut self.settings_modal {
+                        if m.recording_cmd == Some(id) {
+                            m.recording_cmd = None;
+                        }
+                        m.keymap_feedback = Some((false, msg));
+                    }
+                    cx.notify();
+                }
+            }
+            SettingsEvent::Close => {
+                if let Some(m) = &self.settings_modal
+                    && m.sync_inputs_into_config(&mut self.config, cx)
+                {
+                    self.transfer_queue.speed_limit_kbps = (self.config.transfer_speed_limit_kbps
+                        > 0)
+                    .then_some(self.config.transfer_speed_limit_kbps as u64);
+                    self.save_config_if_enabled(cx);
+                }
+                self.close_settings_modal(window, cx);
+            }
+        }
+    }
+
     pub(crate) fn toggle_command_bar(&mut self, cx: &mut Context<Self>) {
         self.config.show_command_bar = !self.config.show_command_bar;
-        self.save_config_if_enabled(cx);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_show_hidden_default(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let next = !self.config.show_hidden_default;
-        self.config.show_hidden_default = next;
-        for pane in [&mut self.left, &mut self.right] {
-            pane.panel.with_active_tab(|tab, m, s| {
-                tab.show_hidden = next;
-                tab.rebuild_visible(m, s);
-            });
+        if self.config.show_command_bar {
+            self.cmdline_temp_open = false;
         }
         self.save_config_if_enabled(cx);
         cx.notify();
     }
 
-    pub(crate) fn apply_editor_preset(
-        &mut self,
-        cmd: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(m) = &self.settings_modal {
-            let value = cmd.to_string();
-            m.editor_input.update(cx, |inp, cx| {
-                inp.set_value(value, window, cx);
-            });
-        }
-        self.config.editor_command = if cmd.trim().is_empty() {
-            None
+    pub(crate) fn toggle_unified_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_unified_sidebar = !self.config.show_unified_sidebar;
+        self.save_config_if_enabled(cx);
+        self.restore_list_focus_if_idle(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_fn_key_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.show_fn_key_bar = !self.config.show_fn_key_bar;
+        self.save_config_if_enabled(cx);
+        self.restore_list_focus_if_idle(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_row_density(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.config.row_density = self.config.row_density.next();
+        let px_val = self.config.row_density.row_height_px() as u32;
+        self.status_notice = Some(if self.locale.is_en() {
+            format!("Switched file list row height to {px_val}px")
         } else {
-            Some(cmd.trim().to_string())
-        };
+            format!("已切换文件列表行高为 {px_val}px")
+        });
         self.save_config_if_enabled(cx);
+        self.restore_list_focus_if_idle(window, cx);
         cx.notify();
     }
 
-    pub(crate) fn append_ignore_pattern_preset(
+    pub(crate) fn is_command_bar_visible(&self) -> bool {
+        self.config.show_command_bar || self.cmdline_temp_open
+    }
+
+    pub(crate) fn toggle_transient_cmdline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.config.show_command_bar {
+            if self.cmdline_input.focus_handle(cx).is_focused(window) {
+                self.config.show_command_bar = false;
+                self.save_config_if_enabled(cx);
+                self.focus_pane(self.active_side, window, cx);
+            } else {
+                self.cmdline_input.focus_handle(cx).focus(window, cx);
+            }
+        } else if self.cmdline_temp_open {
+            self.cmdline_temp_open = false;
+            self.focus_pane(self.active_side, window, cx);
+        } else {
+            self.cmdline_temp_open = true;
+            self.cmdline_input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_transient_cmdline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.cmdline_temp_open {
+            self.cmdline_temp_open = false;
+        } else if self.config.show_command_bar {
+            self.config.show_command_bar = false;
+            self.save_config_if_enabled(cx);
+        }
+        self.focus_pane(self.active_side, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn has_active_transfer(&self) -> bool {
+        self.active_transfer.is_some()
+    }
+
+    pub(crate) fn set_active_transfer_collapsed(
         &mut self,
-        pattern: &str,
+        collapsed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = &mut self.active_transfer {
+            t.collapsed = collapsed;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn on_toolbar_transfer_click(
+        &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(m) = &self.settings_modal else {
+        if let Some(t) = &mut self.active_transfer
+            && t.collapsed
+        {
+            t.collapsed = false;
+            cx.notify();
             return;
-        };
-        let mut items: Vec<String> = m
-            .ignore_input
-            .read(cx)
-            .value()
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !items.iter().any(|existing| existing == pattern) {
-            items.push(pattern.to_string());
         }
-        let joined = items.join(", ");
-        m.ignore_input.update(cx, |inp, cx| {
-            inp.set_value(joined, window, cx);
-        });
-        self.config.ignore_patterns = items;
-        self.save_config_if_enabled(cx);
+        self.execute_command(CommandId::TRANSFER_QUEUE, window, cx);
+    }
+
+    pub(crate) fn toggle_drive_popover(
+        &mut self,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav_overlay = None;
+        self.palette_open = false;
+        if self.drive_popover == Some(side) {
+            self.drive_popover = None;
+            self.focus_pane(self.active_side, window, cx);
+        } else {
+            self.drive_popover = Some(side);
+        }
         cx.notify();
+    }
+
+    pub(crate) fn close_drive_popover(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drive_popover = None;
+        self.focus_pane(self.active_side, window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn drive_short_label_for(&self, dir: &std::path::Path) -> String {
+        if let Some(vol) = self
+            .volumes
+            .iter()
+            .filter(|v| dir.starts_with(&v.mount_point))
+            .max_by_key(|v| v.mount_point.as_os_str().len())
+        {
+            return vol.short_name.clone();
+        }
+        dir.components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/".to_string())
+    }
+
+    pub(crate) fn format_size_bytes(&self, bytes: u64) -> String {
+        let mode = match self.config.size_unit {
+            SizeUnit::Binary => ByteFormatMode::Binary,
+            SizeUnit::Decimal => ByteFormatMode::Decimal,
+            SizeUnit::ExactBytes => ByteFormatMode::Exact,
+        };
+        format_bytes_mode(bytes, mode)
+    }
+
+    pub(crate) fn format_mtime(&self, epoch_secs: i64) -> String {
+        let mode = match self.config.date_format {
+            DateFormat::Relative => TimeFormatMode::Relative,
+            DateFormat::Iso => TimeFormatMode::Iso,
+        };
+        format_timestamp_mode(epoch_secs, mode, self.locale.is_en())
+    }
+
+    pub(crate) fn effective_shortcut_label(&self, id: CommandId) -> Option<String> {
+        effective_shortcut(id, &self.config.custom_shortcuts)
+    }
+
+    pub(crate) fn is_unified_sidebar_open(&self) -> bool {
+        self.config.show_unified_sidebar
+    }
+
+    pub(crate) fn volumes_ref(&self) -> &[VolumeInfo] {
+        &self.volumes
+    }
+
+    pub(crate) fn ftp_profiles_ref(&self) -> &[FtpProfile] {
+        &self.ftp_profiles
+    }
+
+    pub(crate) fn active_dir_path(&self) -> &std::path::Path {
+        &self.active_pane().panel.tab().current_dir
+    }
+
+    pub(crate) fn pane_current_dir(&self, side: PanelSide) -> &std::path::Path {
+        &self.pane(side).panel.tab().current_dir
+    }
+
+    pub(crate) fn active_side_value(&self) -> PanelSide {
+        self.active_side
+    }
+
+    pub(crate) fn select_side_focus(
+        &mut self,
+        side: PanelSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(side, window, cx);
+    }
+
+    pub(crate) fn active_remote_ftp_host(&self) -> Option<(String, u16)> {
+        match &self.active_pane().panel.tab().vfs_mode {
+            Some(VirtualPaneMode::RemoteFtp { host, port, .. }) => Some((host.clone(), *port)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dir_tree_scroll_ref(&self) -> &UniformListScrollHandle {
+        &self.dir_tree_scroll
     }
 
     pub(crate) fn open_config_directory(&mut self, cx: &mut Context<Self>) {
@@ -5791,240 +6904,46 @@ impl SlufyWorkspace {
         )
     }
 
-    pub(crate) fn save_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(m) = self.settings_modal.take() else {
-            return;
-        };
-        let ed = m.editor_input.read(cx).value().trim().to_string();
-        self.config.editor_command = if ed.is_empty() { None } else { Some(ed) };
-        let ig_raw = m.ignore_input.read(cx).value().to_string();
-        self.config.ignore_patterns = ig_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        self.save_config_if_enabled(cx);
-        self.status_notice = Some(
-            tr(
-                self.locale,
-                "设置已保存至本地配置文件",
-                "Settings saved to local config file",
-            )
-            .to_string(),
-        );
-        self.focus_pane(self.active_side, window, cx);
-    }
-
     pub(crate) fn close_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_modal = None;
         self.focus_pane(self.active_side, window, cx);
     }
 
-    /// Clean, 100% draggable window title bar (`WindowControlArea::Drag`).
-    ///
-    /// Interactive menus and toolbar controls intentionally live in `render_menu_toolbar`
-    /// directly beneath this bar (standard client area `HTCLIENT`), preventing Windows
-    /// `WM_NCHITTEST` -> `HTCAPTION` from intercepting mouse clicks as window drags.
+    /// Layer 1 (Top half): Slim, quiet, 100% draggable window frame (`WindowControlArea::Drag` /
+    /// `HTCAPTION`). Verbose subtitle slogans and duplicate full directory paths are omitted so
+    /// the frame stays serene and completely safe for window dragging.
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let i18n = strings_for(self.locale);
-        let tab = self.active_pane().panel.tab();
-        let active_label = if tab.is_synthetic_100k {
-            tr(self.locale, "100K 压测", "100K Benchmark").to_string()
-        } else {
-            tab.current_dir.to_string_lossy().into_owned()
-        };
 
         TitleBar::new().child(
             h_flex()
                 .w_full()
                 .min_w_0()
                 .items_center()
-                .justify_between()
-                .gap_4()
+                .gap_2()
                 .pr_3()
                 .child(
-                    h_flex()
-                        .flex_none()
+                    div()
+                        .flex()
                         .items_center()
-                        .gap_2()
+                        .justify_center()
+                        .size(px(18.0))
+                        .rounded(px(4.0))
+                        .bg(theme.blue.alpha(0.18))
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(18.0))
-                                .rounded(px(4.0))
-                                .bg(theme.blue.alpha(0.18))
-                                .child(
-                                    Icon::new(LucideIcon::Layers)
-                                        .xsmall()
-                                        .text_color(theme.blue),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("Slufy"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(i18n.subtitle),
+                            Icon::new(LucideIcon::Layers)
+                                .xsmall()
+                                .text_color(theme.blue),
                         ),
                 )
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_right()
                         .text_xs()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(theme.muted_foreground)
-                        .truncate()
-                        .child(active_label),
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("Slufy"),
                 ),
         )
-    }
-
-    fn render_volume_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().colors;
-        let mono_font = cx.theme().mono_font_family.clone();
-        let active_dir = &self.active_pane().panel.tab().current_dir;
-
-        let mut active_vol_summary: Option<String> = None;
-        let mut volume_strip = h_flex()
-            .flex_1()
-            .items_center()
-            .gap_1p5()
-            .min_w_0()
-            .overflow_x_hidden();
-
-        for (ix, vol) in self.volumes.iter().enumerate() {
-            let is_current = active_dir.starts_with(&vol.mount_point);
-            if is_current {
-                let i18n = strings_for(self.locale);
-                active_vol_summary = Some(match self.locale {
-                    Locale::ZhCn => format!(
-                        "{} · {} {} / {} {}",
-                        vol.display_name,
-                        i18n.vol_free,
-                        format_bytes(vol.available_bytes),
-                        i18n.vol_total,
-                        format_bytes(vol.total_bytes)
-                    ),
-                    Locale::EnUs => format!(
-                        "{} · {} {} / {} {}",
-                        vol.display_name,
-                        format_bytes(vol.available_bytes),
-                        i18n.vol_free,
-                        format_bytes(vol.total_bytes),
-                        i18n.vol_total
-                    ),
-                });
-            }
-            let mount_target = vol.mount_point.clone();
-            let ratio = vol.used_ratio();
-            let fill_px = (28.0 * ratio).round().clamp(2.0, 28.0);
-            let bar_color = if ratio > 0.9 {
-                theme.warning
-            } else if is_current {
-                theme.blue
-            } else {
-                theme.secondary_foreground.alpha(0.65)
-            };
-
-            volume_strip = volume_strip.child(
-                div()
-                    .id(("vol-chip", ix))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .h(px(24.0))
-                    .px_2()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(if is_current {
-                        theme.blue.alpha(0.65)
-                    } else {
-                        theme.border
-                    })
-                    .bg(if is_current {
-                        theme.list_active
-                    } else {
-                        theme.background
-                    })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.secondary_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.navigate_side_to(
-                                this.active_side,
-                                mount_target.clone(),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .child(
-                        Icon::new(LucideIcon::HardDrive)
-                            .xsmall()
-                            .text_color(if is_current {
-                                theme.blue
-                            } else {
-                                theme.muted_foreground
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(if is_current {
-                                gpui_kit::FontWeight::MEDIUM
-                            } else {
-                                gpui_kit::FontWeight::NORMAL
-                            })
-                            .text_color(if is_current {
-                                theme.foreground
-                            } else {
-                                theme.secondary_foreground
-                            })
-                            .child(vol.short_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(4.0))
-                            .rounded(px(2.0))
-                            .bg(theme.muted)
-                            .child(div().w(px(fill_px)).h_full().rounded(px(2.0)).bg(bar_color)),
-                    ),
-            );
-        }
-
-        h_flex()
-            .w_full()
-            .h(px(32.0))
-            .px_3()
-            .gap_3()
-            .items_center()
-            .justify_between()
-            .bg(theme.status_bar)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(volume_strip)
-            .children(active_vol_summary.map(|summary| {
-                div()
-                    .flex_none()
-                    .text_xs()
-                    .font_family(mono_font)
-                    .text_color(theme.muted_foreground)
-                    .child(summary)
-            }))
     }
 
     fn render_file_pane(&self, side: PanelSide, cx: &mut Context<Self>) -> AnyElement {
@@ -6051,6 +6970,8 @@ impl SlufyWorkspace {
         } else {
             theme.border
         };
+        let show_tabs_row = !(self.config.hide_single_tab && tab_count <= 1);
+        let side_ix = if side == PanelSide::Left { 0usize } else { 1 };
 
         // Tab strip (32px on 4px scale)
         let mut tabs_row = h_flex()
@@ -6100,6 +7021,7 @@ impl SlufyWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
                             this.pane_mut(side).panel.active_tab = t_ix;
+                            this.return_locked_tab_to_root_if_configured(side);
                             this.sync_watched_dirs();
                             this.sync_pane_inputs(side, window, cx);
                             this.focus_pane(side, window, cx);
@@ -6226,17 +7148,80 @@ impl SlufyWorkspace {
             })),
         );
 
-        // Navigation + Path Input + Quick Filter bar (36px on 4px scale)
+        let role_badge: AnyElement = if is_active_side {
+            div()
+                .id(("pane-role-badge", side_ix))
+                .flex_none()
+                .h(px(20.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .bg(theme.blue)
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(theme.primary_foreground)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.focus_pane(side, window, cx);
+                    }),
+                )
+                .child(tr(self.locale, "源面板", "Source"))
+                .into_any_element()
+        } else {
+            div()
+                .id(("pane-role-badge", side_ix))
+                .flex_none()
+                .h(px(20.0))
+                .px_1p5()
+                .rounded(px(4.0))
+                .flex()
+                .items_center()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background.alpha(0.55))
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.blue).text_color(theme.foreground))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.focus_pane(side, window, cx);
+                    }),
+                )
+                .child(tr(self.locale, "目标面板", "Target"))
+                .into_any_element()
+        };
+
+        let compact_nav =
+            (self.quick_view_open || self.config.show_unified_sidebar || self.dir_tree_open)
+                && !self.vertical_split;
+        let drive_short = self.drive_short_label_for(&tab.current_dir);
+        let drive_pop_open = self.drive_popover == Some(side);
+
+        // Navigation + Drive Pill + Path Input + Quick Filter bar (36px on 4px scale)
         let nav_bar = h_flex()
             .h(px(36.0))
             .px_2()
-            .gap_1p5()
+            .gap_1()
             .items_center()
-            .bg(theme.tab_bar)
+            .bg(if is_active_side {
+                theme.blue.alpha(0.10)
+            } else {
+                theme.tab_bar
+            })
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(if is_active_side {
+                theme.blue
+            } else {
+                theme.border
+            })
+            .child(role_badge)
             .child(
-                Button::new(("nav-back", if side == PanelSide::Left { 0usize } else { 1 }))
+                Button::new(("nav-back", side_ix))
                     .tab_stop(false)
                     .xsmall()
                     .ghost()
@@ -6248,7 +7233,7 @@ impl SlufyWorkspace {
                     })),
             )
             .child(
-                Button::new(("nav-fwd", if side == PanelSide::Left { 0usize } else { 1 }))
+                Button::new(("nav-fwd", side_ix))
                     .tab_stop(false)
                     .xsmall()
                     .ghost()
@@ -6260,7 +7245,7 @@ impl SlufyWorkspace {
                     })),
             )
             .child(
-                Button::new(("nav-up", if side == PanelSide::Left { 0usize } else { 1 }))
+                Button::new(("nav-up", side_ix))
                     .tab_stop(false)
                     .xsmall()
                     .ghost()
@@ -6272,69 +7257,68 @@ impl SlufyWorkspace {
                     })),
             )
             .child(
-                Button::new((
-                    "nav-reload",
-                    if side == PanelSide::Left { 0usize } else { 1 },
-                ))
-                .tab_stop(false)
-                .xsmall()
-                .ghost()
-                .icon(LucideIcon::RefreshCw)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_side = side;
-                    this.execute_command(CommandId::REREAD_SOURCE, window, cx);
-                })),
+                Button::new(("nav-reload", side_ix))
+                    .tab_stop(false)
+                    .xsmall()
+                    .ghost()
+                    .icon(LucideIcon::RefreshCw)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_side = side;
+                        this.execute_command(CommandId::REREAD_SOURCE, window, cx);
+                    })),
             )
+            .child(render_drive_pill(side, &drive_short, drive_pop_open, cx))
             .child(render_breadcrumb_or_input(
                 side,
                 &tab.current_dir,
                 tab.vfs_mode.as_ref(),
                 tab.is_synthetic_100k,
-                (self.quick_view_open || self.dir_tree_open) && !self.vertical_split,
+                compact_nav,
                 pane.path_editing,
                 self.locale,
                 &pane.path_input,
                 cx,
             ))
             .child(
-                Button::new((
-                    "nav-history",
-                    if side == PanelSide::Left { 0usize } else { 1 },
-                ))
-                .tab_stop(false)
-                .xsmall()
-                .ghost()
-                .icon(LucideIcon::Clock)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_side = side;
-                    this.execute_command(CommandId::DIRECTORY_HISTORY, window, cx);
-                })),
+                Button::new(("nav-history", side_ix))
+                    .tab_stop(false)
+                    .xsmall()
+                    .ghost()
+                    .icon(LucideIcon::Clock)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_side = side;
+                        this.execute_command(CommandId::DIRECTORY_HISTORY, window, cx);
+                    })),
             )
             .child(
-                Button::new((
-                    "nav-hotlist",
-                    if side == PanelSide::Left { 0usize } else { 1 },
-                ))
-                .tab_stop(false)
-                .xsmall()
-                .ghost()
-                .icon(LucideIcon::Star)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.active_side = side;
-                    this.execute_command(CommandId::DIRECTORY_HOTLIST, window, cx);
-                })),
+                Button::new(("nav-hotlist", side_ix))
+                    .tab_stop(false)
+                    .xsmall()
+                    .ghost()
+                    .icon(LucideIcon::Star)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.active_side = side;
+                        this.execute_command(CommandId::DIRECTORY_HOTLIST, window, cx);
+                    })),
             )
+            .when(!show_tabs_row, |el| {
+                el.child(
+                    Button::new(("nav-inline-new-tab", side_ix))
+                        .tab_stop(false)
+                        .xsmall()
+                        .ghost()
+                        .icon(LucideIcon::Plus)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.active_side = side;
+                            this.execute_command(CommandId::OPEN_NEW_TAB, window, cx);
+                        })),
+                )
+            })
             .child(
                 div()
                     .key_context("SlufyFilterInput")
-                    .w(px(
-                        if (self.quick_view_open || self.dir_tree_open) && !self.vertical_split {
-                            96.0
-                        } else {
-                            136.0
-                        },
-                    ))
-                    .max_w(relative(0.34))
+                    .w(px(if compact_nav { 88.0 } else { 124.0 }))
+                    .max_w(relative(0.30))
                     .child(
                         Input::new(&pane.filter_input)
                             .xsmall()
@@ -6470,6 +7454,7 @@ impl SlufyWorkspace {
             let pane = ws.pane(side);
             let tab = pane.panel.tab();
             let is_active_pane = ws.active_side == side;
+            let row_height = ws.config.row_density.row_height_px();
             let theme = cx.theme();
             let rename_for_side = ws
                 .inline_rename
@@ -6491,25 +7476,32 @@ impl SlufyWorkspace {
                     let row_bg = if is_cursor && is_active_pane {
                         theme.list_active
                     } else if is_marked {
-                        mark_color.alpha(0.16)
+                        mark_color.alpha(if is_active_pane { 0.16 } else { 0.11 })
                     } else if is_cursor {
-                        theme.secondary
+                        theme.secondary.alpha(0.45)
                     } else {
                         theme.table
                     };
 
                     let row_border = if is_cursor && is_active_pane {
                         theme.list_active_border
+                    } else if is_cursor {
+                        theme.border
                     } else {
                         theme.transparent
                     };
 
-                    let name_color = if is_marked {
+                    let base_name_color = if is_marked {
                         mark_color
                     } else if entry.is_hidden {
                         theme.muted_foreground
                     } else {
                         theme.foreground
+                    };
+                    let name_color = if is_active_pane {
+                        base_name_color
+                    } else {
+                        base_name_color.alpha(0.72)
                     };
 
                     let icon_glyph = match entry.category {
@@ -6521,25 +7513,44 @@ impl SlufyWorkspace {
                         FileCategory::Media | FileCategory::Executable => LucideIcon::Binary,
                         FileCategory::Generic => LucideIcon::File,
                     };
-                    let icon_color = if is_marked {
+                    let base_icon_color = if is_marked {
                         mark_color
                     } else if entry.kind.is_dir_like() {
                         theme.blue
                     } else {
                         theme.secondary_foreground
                     };
+                    let icon_color = if is_active_pane {
+                        base_icon_color
+                    } else {
+                        base_icon_color.alpha(0.72)
+                    };
+                    let secondary_text_col = if is_active_pane {
+                        theme.secondary_foreground
+                    } else {
+                        theme.secondary_foreground.alpha(0.72)
+                    };
+                    let muted_text_col = if is_active_pane {
+                        theme.muted_foreground
+                    } else {
+                        theme.muted_foreground.alpha(0.72)
+                    };
 
                     let row_i18n = strings_for(ws.locale);
                     let size_text: SharedString = match entry.kind {
                         EntryKind::ParentDir => row_i18n.parent_dir_tag.into(),
                         EntryKind::Directory if entry.dir_size_calculated => {
-                            format_bytes(entry.size).into()
+                            ws.format_size_bytes(entry.size).into()
                         }
                         EntryKind::Directory => row_i18n.dir_tag.into(),
-                        EntryKind::File | EntryKind::Symlink => format_bytes(entry.size).into(),
+                        EntryKind::File | EntryKind::Symlink => {
+                            ws.format_size_bytes(entry.size).into()
+                        }
                     };
                     let mod_text: SharedString = if entry.kind == EntryKind::ParentDir {
                         row_i18n.parent_dir_mod.into()
+                    } else if entry.modified_epoch_secs > 0 {
+                        ws.format_mtime(entry.modified_epoch_secs).into()
                     } else {
                         entry.modified_display.clone().into()
                     };
@@ -6599,7 +7610,7 @@ impl SlufyWorkspace {
                         .flex()
                         .flex_row()
                         .items_center()
-                        .h(px(ROW_HEIGHT))
+                        .h(px(row_height))
                         .pl(px(ROW_PAD_LEFT))
                         .pr(px(ROW_PAD_RIGHT))
                         .bg(row_bg)
@@ -6618,7 +7629,19 @@ impl SlufyWorkspace {
                                 },
                             )
                         })
-                        .when(is_marked, |d| {
+                        .when(is_cursor && is_active_pane, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .top(px(2.0))
+                                    .bottom(px(2.0))
+                                    .w(px(3.0))
+                                    .rounded_r(px(2.0))
+                                    .bg(theme.blue),
+                            )
+                        })
+                        .when(is_marked && !(is_cursor && is_active_pane), |d| {
                             d.child(
                                 div()
                                     .absolute()
@@ -6643,7 +7666,7 @@ impl SlufyWorkspace {
                                     t.cursor = vis_ix;
                                 });
                                 this.focus_pane(side, window, cx);
-                                if ev.click_count >= 2 {
+                                if this.config.single_click_open || ev.click_count >= 2 {
                                     this.activate_focused_entry(window, cx);
                                 }
                             });
@@ -6676,7 +7699,7 @@ impl SlufyWorkspace {
                                 .flex_none()
                                 .truncate()
                                 .text_xs()
-                                .text_color(theme.secondary_foreground)
+                                .text_color(secondary_text_col)
                                 .child(entry.ext.clone()),
                         )
                         .child(
@@ -6686,7 +7709,7 @@ impl SlufyWorkspace {
                                 .text_right()
                                 .text_xs()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.secondary_foreground)
+                                .text_color(secondary_text_col)
                                 .child(size_text),
                         )
                         .child(
@@ -6697,7 +7720,7 @@ impl SlufyWorkspace {
                                 .text_right()
                                 .text_xs()
                                 .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
+                                .text_color(muted_text_col)
                                 .child(mod_text),
                         )
                 })
@@ -6714,13 +7737,13 @@ impl SlufyWorkspace {
                         "已标记 {} / {} 项 ({})",
                         format_count(marked_items),
                         format_count(total_items),
-                        format_bytes(marked_bytes)
+                        self.format_size_bytes(marked_bytes)
                     )
                 } else {
                     format!(
                         "共 {} 项 ({})",
                         format_count(total_items),
-                        format_bytes(total_bytes)
+                        self.format_size_bytes(total_bytes)
                     )
                 }
             }
@@ -6730,21 +7753,23 @@ impl SlufyWorkspace {
                         "Marked {} / {} ({})",
                         format_count(marked_items),
                         format_count(total_items),
-                        format_bytes(marked_bytes)
+                        self.format_size_bytes(marked_bytes)
                     )
                 } else {
                     format!(
                         "{} items ({})",
                         format_count(total_items),
-                        format_bytes(total_bytes)
+                        self.format_size_bytes(total_bytes)
                     )
                 }
             }
         };
-        let perf_text = format!(
-            "{} {load_ms:.1}ms · {} {filter_ms:.1}ms",
-            i18n.read_label, i18n.view_label
-        );
+        let perf_text = self.config.show_perf_metrics.then(|| {
+            format!(
+                "{} {load_ms:.1}ms · {} {filter_ms:.1}ms",
+                i18n.read_label, i18n.view_label
+            )
+        });
 
         let menu_entity = cx.entity();
         let menu_list_focus = list_focus.clone();
@@ -6765,7 +7790,7 @@ impl SlufyWorkspace {
             .size_full()
             .bg(theme.table)
             .child(div().h(px(2.0)).w_full().bg(top_accent))
-            .child(tabs_row)
+            .when(show_tabs_row, |d| d.child(tabs_row))
             .child(nav_bar)
             .children(new_entry_bar)
             .when(!self.thumbnail_mode, |d| d.child(header))
@@ -6886,12 +7911,12 @@ impl SlufyWorkspace {
                             })
                             .child(footer_summary),
                     )
-                    .child(
+                    .children(perf_text.map(|pt| {
                         div()
                             .font_family(mono_font)
                             .text_color(theme.muted_foreground)
-                            .child(perf_text),
-                    ),
+                            .child(pt)
+                    })),
             )
             .into_any_element()
     }
@@ -7900,129 +8925,198 @@ impl SlufyWorkspace {
     fn render_bottom_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         let i18n = strings_for(self.locale);
-        let keys: &[(&str, &str, CommandId)] = &[
-            (
-                compact_command_shortcut(CommandId::RENAME_SINGLE_FILE).unwrap_or("F2"),
-                i18n.action_rename,
-                CommandId::RENAME_SINGLE_FILE,
-            ),
-            (
-                compact_command_shortcut(CommandId::LIST_VIEWER).unwrap_or("F3"),
-                i18n.action_view,
-                CommandId::LIST_VIEWER,
-            ),
-            (
-                compact_command_shortcut(CommandId::EDIT_FILE).unwrap_or("F4"),
-                i18n.action_edit,
-                CommandId::EDIT_FILE,
-            ),
-            (
-                compact_command_shortcut(CommandId::COPY_FILES).unwrap_or("F5"),
-                i18n.action_copy,
-                CommandId::COPY_FILES,
-            ),
-            (
-                compact_command_shortcut(CommandId::MOVE_FILES).unwrap_or("F6"),
-                i18n.action_move,
-                CommandId::MOVE_FILES,
-            ),
-            (
-                compact_command_shortcut(CommandId::MKDIR).unwrap_or("F7"),
-                i18n.action_mkdir,
-                CommandId::MKDIR,
-            ),
-            (
-                compact_command_shortcut(CommandId::DELETE_FILES).unwrap_or("F8"),
-                i18n.action_delete,
-                CommandId::DELETE_FILES,
-            ),
-            (
-                compact_command_shortcut(CommandId::SRC_QUICK_VIEW).unwrap_or("Ctrl+Q"),
-                i18n.action_preview,
-                CommandId::SRC_QUICK_VIEW,
-            ),
-            (
-                compact_command_shortcut(CommandId::COMMAND_BROWSER).unwrap_or("Ctrl+K"),
-                i18n.action_palette,
-                CommandId::COMMAND_BROWSER,
-            ),
-        ];
+        let left_content: AnyElement = if self.config.show_fn_key_bar {
+            let keys: &[(CommandId, &str, &str)] = &[
+                (CommandId::RENAME_SINGLE_FILE, "F2", i18n.action_rename),
+                (CommandId::LIST_VIEWER, "F3", i18n.action_view),
+                (CommandId::EDIT_FILE, "F4", i18n.action_edit),
+                (CommandId::COPY_FILES, "F5", i18n.action_copy),
+                (CommandId::MOVE_FILES, "F6", i18n.action_move),
+                (CommandId::MKDIR, "F7", i18n.action_mkdir),
+                (CommandId::DELETE_FILES, "F8", i18n.action_delete),
+                (CommandId::SRC_QUICK_VIEW, "Ctrl+Q", i18n.action_preview),
+                (CommandId::COMMAND_BROWSER, "Ctrl+K", i18n.action_palette),
+            ];
 
-        let mut key_deck = h_flex().items_center().gap_1p5();
-        for (ix, &(k, label, cmd_id)) in keys.iter().enumerate() {
-            key_deck = key_deck.child(
-                div()
-                    .id(("fn-key", ix))
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_1p5()
-                    .h(px(24.0))
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.secondary_hover))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            this.execute_command(cmd_id, window, cx);
-                        }),
-                    )
-                    .child(Kbd::label(k).outline())
-                    .child(div().text_xs().text_color(theme.foreground).child(label)),
-            );
-        }
-
-        let has_notice = self.status_notice.is_some();
-        let notice = self
-            .status_notice
-            .clone()
-            .unwrap_or_else(|| i18n.bottom_hint.to_string());
-        let notice_color = if has_notice {
-            let lower = notice.to_ascii_lowercase();
-            if notice.contains("失败")
-                || notice.contains("不能")
-                || notice.contains("错误")
-                || notice.contains("无法")
-                || lower.contains("failed")
-                || lower.contains("cannot")
-                || lower.contains("error")
-                || lower.contains("unable")
-                || lower.contains("invalid")
-            {
-                theme.warning
-            } else {
-                theme.foreground
+            let mut key_deck = h_flex().items_center().gap_1p5();
+            for (ix, &(cmd_id, fallback_k, label)) in keys.iter().enumerate() {
+                let k = self
+                    .effective_shortcut_label(cmd_id)
+                    .unwrap_or_else(|| fallback_k.to_string());
+                key_deck = key_deck.child(
+                    div()
+                        .id(("fn-key", ix))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .px_1p5()
+                        .h(px(24.0))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.secondary_hover))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.execute_command(cmd_id, window, cx);
+                            }),
+                        )
+                        .child(Kbd::label(k).outline())
+                        .child(div().text_xs().text_color(theme.foreground).child(label)),
+                );
             }
+            div().flex_none().child(key_deck).into_any_element()
         } else {
-            theme.secondary_foreground
+            let tab = self.active_pane().panel.tab();
+            let (marked_items, total_items, marked_bytes, total_bytes) = tab.stats();
+            let summary = match self.locale {
+                Locale::ZhCn => {
+                    if marked_items > 0 {
+                        format!(
+                            "当前源面板：已标记 {} / {} 项 ({}) · {}",
+                            format_count(marked_items),
+                            format_count(total_items),
+                            self.format_size_bytes(marked_bytes),
+                            tab.current_dir.display()
+                        )
+                    } else {
+                        format!(
+                            "当前源面板：共 {} 项 ({}) · {}",
+                            format_count(total_items),
+                            self.format_size_bytes(total_bytes),
+                            tab.current_dir.display()
+                        )
+                    }
+                }
+                Locale::EnUs => {
+                    if marked_items > 0 {
+                        format!(
+                            "Source: Marked {} / {} ({}) · {}",
+                            format_count(marked_items),
+                            format_count(total_items),
+                            self.format_size_bytes(marked_bytes),
+                            tab.current_dir.display()
+                        )
+                    } else {
+                        format!(
+                            "Source: {} items ({}) · {}",
+                            format_count(total_items),
+                            self.format_size_bytes(total_bytes),
+                            tab.current_dir.display()
+                        )
+                    }
+                }
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .text_color(theme.secondary_foreground)
+                .truncate()
+                .child(summary)
+                .into_any_element()
+        };
+
+        let right_content: AnyElement = if let Some(active) = self
+            .active_transfer
+            .as_ref()
+            .filter(|t| t.collapsed && t.conflict.is_none())
+        {
+            let pct = (active.progress.fraction() * 100.0).round() as u32;
+            let op = active.progress.kind.label_for(self.locale.is_en());
+            let pill_label = match self.locale {
+                Locale::ZhCn => format!("正在{op} {pct}% · 点击展开"),
+                Locale::EnUs => format!("{op} {pct}% · Expand"),
+            };
+            h_flex()
+                .id("bottom-transfer-pill")
+                .flex_none()
+                .h(px(22.0))
+                .px_2p5()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(theme.blue.alpha(0.15))
+                .border_1()
+                .border_color(theme.blue)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.set_active_transfer_collapsed(false, cx);
+                    }),
+                )
+                .child(
+                    Icon::new(LucideIcon::ArrowRightLeft)
+                        .xsmall()
+                        .text_color(theme.blue),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(theme.blue)
+                        .child(pill_label),
+                )
+                .into_any_element()
+        } else {
+            let cmdline_key = self
+                .effective_shortcut_label(CommandId::FOCUS_CMDLINE)
+                .unwrap_or_else(|| "Ctrl+`".to_string());
+            let default_hint = match self.locale {
+                Locale::ZhCn => format!("{cmdline_key} 唤出终端栏 · Tab 切换源/目标面板"),
+                Locale::EnUs => format!("{cmdline_key} Terminal Bar · Tab Switch Source/Target"),
+            };
+            let has_notice = self.status_notice.is_some();
+            let notice = self.status_notice.clone().unwrap_or(default_hint);
+            let notice_color = if has_notice {
+                let lower = notice.to_ascii_lowercase();
+                if notice.contains("失败")
+                    || notice.contains("不能")
+                    || notice.contains("错误")
+                    || notice.contains("无法")
+                    || lower.contains("failed")
+                    || lower.contains("cannot")
+                    || lower.contains("error")
+                    || lower.contains("unable")
+                    || lower.contains("invalid")
+                {
+                    theme.warning
+                } else {
+                    theme.foreground
+                }
+            } else {
+                theme.muted_foreground
+            };
+            div()
+                .flex_1()
+                .min_w_0()
+                .pl_4()
+                .text_right()
+                .text_xs()
+                .truncate()
+                .text_color(notice_color)
+                .child(notice)
+                .into_any_element()
         };
 
         h_flex()
             .h(px(32.0))
             .px_3()
+            .gap_3()
             .items_center()
             .justify_between()
             .bg(theme.status_bar)
             .border_t_1()
             .border_color(theme.status_bar_border)
-            .child(div().flex_none().child(key_deck))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .pl_4()
-                    .text_right()
-                    .text_xs()
-                    .truncate()
-                    .text_color(notice_color)
-                    .child(notice),
-            )
+            .child(left_content)
+            .child(right_content)
     }
 
     fn render_command_palette(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let cmds = self.filtered_palette_commands(cx);
-        if !cmds.is_empty() && self.palette_cursor >= cmds.len() {
-            self.palette_cursor = cmds.len() - 1;
+        let entries = self.filtered_palette_entries(cx);
+        if !entries.is_empty() && self.palette_cursor >= entries.len() {
+            self.palette_cursor = entries.len() - 1;
         }
         let cursor = self.palette_cursor;
         let palette_input = self.palette_input.clone();
@@ -8032,22 +9126,145 @@ impl SlufyWorkspace {
         let card_bg = theme.popover;
         let border_col = theme.border;
 
-        let count = cmds.len();
+        let count = entries.len();
         let entity = cx.entity();
         let list = uniform_list("cmd-palette-list", count, move |range, _, cx| {
-            let (cmds_snapshot, is_en) = {
+            let (
+                entries_snapshot,
+                is_en,
+                custom_shortcuts,
+                sidebar_on,
+                fn_bar_on,
+                row_density,
+                cmdbar_on,
+            ) = {
                 let mut matcher = Matcher::new(Config::DEFAULT);
                 let ws = entity.read(cx);
                 let q = ws.palette_input.read(cx).value().to_string();
-                (filter_commands(&q, &mut matcher), ws.locale.is_en())
+                let snap =
+                    Self::build_palette_entries(&q, ws.config.show_perf_metrics, &mut matcher);
+                (
+                    snap,
+                    ws.locale.is_en(),
+                    ws.config.custom_shortcuts.clone(),
+                    ws.config.show_unified_sidebar,
+                    ws.config.show_fn_key_bar,
+                    ws.config.row_density,
+                    ws.is_command_bar_visible(),
+                )
             };
             let theme = cx.theme();
+            let platform = ShortcutPlatform::current();
             range
                 .filter_map(|ix| {
-                    let cmd = *cmds_snapshot.get(ix)?;
+                    let entry = *entries_snapshot.get(ix)?;
                     let is_sel = ix == cursor;
                     let click_entity = entity.clone();
-                    let cmd_id = cmd.id;
+
+                    let (title, status_pill, category_label, shortcut_opt): (
+                        String,
+                        Option<String>,
+                        String,
+                        Option<String>,
+                    ) = match entry {
+                        PaletteEntry::QuickToggle(toggle) => {
+                            let cat = if is_en {
+                                "Quick UI Toggle".to_string()
+                            } else {
+                                "界面偏好切换".to_string()
+                            };
+                            match toggle {
+                                QuickPaletteToggle::UnifiedSidebar => (
+                                    if is_en {
+                                        "Toggle Unified Left Sidebar".to_string()
+                                    } else {
+                                        "切换左侧统一导航栏".to_string()
+                                    },
+                                    Some(
+                                        if sidebar_on {
+                                            if is_en { "ON" } else { "已显示" }
+                                        } else if is_en {
+                                            "OFF"
+                                        } else {
+                                            "已隐藏"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    cat,
+                                    None,
+                                ),
+                                QuickPaletteToggle::FnKeyBar => (
+                                    if is_en {
+                                        "Toggle Bottom Function Key Bar".to_string()
+                                    } else {
+                                        "切换底部功能键提示条".to_string()
+                                    },
+                                    Some(
+                                        if fn_bar_on {
+                                            if is_en { "ON" } else { "已显示" }
+                                        } else if is_en {
+                                            "OFF"
+                                        } else {
+                                            "已隐藏"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    cat,
+                                    None,
+                                ),
+                                QuickPaletteToggle::RowDensity => {
+                                    let dens_label = match (row_density, is_en) {
+                                        (RowDensity::Compact, false) => "紧凑 24px",
+                                        (RowDensity::Compact, true) => "Compact 24px",
+                                        (RowDensity::Standard, false) => "标准 30px",
+                                        (RowDensity::Standard, true) => "Standard 30px",
+                                        (RowDensity::Relaxed, false) => "舒适 36px",
+                                        (RowDensity::Relaxed, true) => "Relaxed 36px",
+                                    };
+                                    (
+                                        if is_en {
+                                            "Cycle File List Row Density".to_string()
+                                        } else {
+                                            "切换文件列表行高密度".to_string()
+                                        },
+                                        Some(dens_label.to_string()),
+                                        cat,
+                                        None,
+                                    )
+                                }
+                                QuickPaletteToggle::CommandBar => (
+                                    if is_en {
+                                        "Toggle Bottom Terminal Command Bar".to_string()
+                                    } else {
+                                        "切换底部终端命令行栏".to_string()
+                                    },
+                                    Some(
+                                        if cmdbar_on {
+                                            if is_en { "OPEN" } else { "已展开" }
+                                        } else if is_en {
+                                            "HIDDEN"
+                                        } else {
+                                            "按需隐藏"
+                                        }
+                                        .to_string(),
+                                    ),
+                                    cat,
+                                    effective_shortcut_for(
+                                        CommandId::FOCUS_CMDLINE,
+                                        platform,
+                                        &custom_shortcuts,
+                                    ),
+                                ),
+                            }
+                        }
+                        PaletteEntry::Command(cmd) => (
+                            cmd.title_for(is_en).to_string(),
+                            None,
+                            cmd.category.label_for(is_en).to_string(),
+                            effective_shortcut_for(cmd.id, platform, &custom_shortcuts),
+                        ),
+                    };
+
                     Some(
                         div()
                             .id(("palette-item", ix))
@@ -8067,9 +9284,7 @@ impl SlufyWorkspace {
                             .hover(|s| if is_sel { s } else { s.bg(theme.list_hover) })
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 click_entity.update(cx, |this, cx| {
-                                    this.palette_open = false;
-                                    this.focus_pane(this.active_side, window, cx);
-                                    this.execute_command(cmd_id, window, cx);
+                                    this.execute_palette_entry(entry, window, cx);
                                 });
                             })
                             .child(
@@ -8084,16 +9299,19 @@ impl SlufyWorkspace {
                                             .text_xs()
                                             .text_color(theme.foreground)
                                             .truncate()
-                                            .child(cmd.title_for(is_en)),
+                                            .child(title),
                                     )
-                                    .child(
+                                    .children(status_pill.map(|pill| {
                                         div()
                                             .flex_none()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.0))
+                                            .bg(theme.blue.alpha(0.14))
                                             .text_xs()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_color(theme.muted_foreground)
-                                            .child(format!("{} (#{})", cmd.code, cmd.id.0)),
-                                    ),
+                                            .text_color(theme.blue)
+                                            .child(pill)
+                                    })),
                             )
                             .child(
                                 h_flex()
@@ -8104,11 +9322,9 @@ impl SlufyWorkspace {
                                         div()
                                             .text_xs()
                                             .text_color(theme.muted_foreground)
-                                            .child(cmd.category.label_for(is_en)),
+                                            .child(category_label),
                                     )
-                                    .children(
-                                        cmd.display_shortcut().map(|s| Kbd::label(s).outline()),
-                                    ),
+                                    .children(shortcut_opt.map(|s| Kbd::label(s).outline())),
                             ),
                     )
                 })
@@ -8218,7 +9434,15 @@ impl Render for SlufyWorkspace {
                 group.into_any_element()
             };
 
-            if self.dir_tree_open
+            if self.config.show_unified_sidebar {
+                let sidebar_el = render_unified_sidebar(self, cx);
+                h_flex()
+                    .size_full()
+                    .min_w_0()
+                    .child(sidebar_el)
+                    .child(div().flex_1().min_w_0().h_full().child(panes_area))
+                    .into_any_element()
+            } else if self.dir_tree_open
                 && let Some(tree) = &self.dir_tree
             {
                 let active_dir = self.active_pane().panel.tab().current_dir.clone();
@@ -8240,10 +9464,28 @@ impl Render for SlufyWorkspace {
             }
         };
 
+        let active_tabs_hidden =
+            self.config.hide_single_tab && self.active_pane().panel.tabs.len() <= 1;
+        let active_popover_top = if active_tabs_hidden { 110.0 } else { 142.0 };
+
         let palette_overlay = self.palette_open.then(|| self.render_command_palette(cx));
+        let drive_popover_overlay = self.drive_popover.map(|side| {
+            let side_tabs_hidden =
+                self.config.hide_single_tab && self.pane(side).panel.tabs.len() <= 1;
+            let top_px = if side_tabs_hidden { 110.0 } else { 142.0 };
+            render_drive_popover(self, side, top_px, cx)
+        });
         let nav_overlay_el = self.nav_overlay.as_ref().map(|overlay| {
             let hist = self.active_history_entries();
-            render_nav_overlay(overlay, &self.config.hotlist, &hist, self.locale, cx)
+            render_nav_overlay(
+                self,
+                overlay,
+                &self.config.hotlist,
+                &hist,
+                active_popover_top,
+                self.locale,
+                cx,
+            )
         });
         let confirm_overlay = self
             .transfer_confirm
@@ -8282,13 +9524,12 @@ impl Render for SlufyWorkspace {
             .as_ref()
             .map(|state| render_attrs_comment_modal(state, self.locale, cx));
         let settings_overlay = self.settings_modal.as_ref().map(|state| {
-            render_settings_modal(
+            render_settings_center(
                 state,
                 &self.config,
                 &self.config_path,
                 self.locale,
-                self.dir_tree_open,
-                self.thumbnail_mode,
+                Self::handle_settings_event,
                 cx,
             )
         });
@@ -8326,11 +9567,11 @@ impl Render for SlufyWorkspace {
         let progress_overlay = self
             .active_transfer
             .as_ref()
-            .filter(|t| t.conflict.is_none())
+            .filter(|t| t.conflict.is_none() && !t.collapsed)
             .map(|transfer| render_progress_overlay(transfer, self.locale, cx));
         let active_dir_for_cmd = self.active_pane().panel.tab().current_dir.clone();
         let cmd_i18n = strings_for(self.locale);
-        let command_bar = self.config.show_command_bar.then(|| {
+        let command_bar = (self.config.show_command_bar || self.cmdline_temp_open).then(|| {
             render_command_bar(
                 &active_dir_for_cmd,
                 &self.cmdline_input,
@@ -8409,6 +9650,15 @@ impl Render for SlufyWorkspace {
             }))
             .on_action(cx.listener(|this, _: &OpenAttrsComment, window, cx| {
                 this.execute_command(CommandId::SET_ATTRIB, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUnifiedSidebar, window, cx| {
+                this.toggle_unified_sidebar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFnKeyBar, window, cx| {
+                this.toggle_fn_key_bar(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleRowDensity, window, cx| {
+                this.cycle_row_density(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleDirTree, window, cx| {
                 this.execute_command(CommandId::SEPARATE_TREE, window, cx);
@@ -8701,7 +9951,7 @@ impl Render for SlufyWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| {
-                let count = this.filtered_palette_commands(cx).len();
+                let count = this.filtered_palette_entries(cx).len();
                 if this.palette_cursor + 1 < count {
                     this.palette_cursor += 1;
                     this.palette_scroll
@@ -8782,14 +10032,14 @@ impl Render for SlufyWorkspace {
                     this.close_utilities_modal(window, cx);
                     return;
                 }
-                if this.active_transfer.is_some() {
-                    this.cancel_active_transfer(cx);
-                    return;
-                }
                 if this.palette_open {
                     this.palette_open = false;
                 } else if this.nav_overlay.is_some() {
                     this.nav_overlay = None;
+                } else if this.drive_popover.is_some() {
+                    this.drive_popover = None;
+                } else if this.cmdline_temp_open && !this.config.show_command_bar {
+                    this.cmdline_temp_open = false;
                 } else if this.left.path_editing || this.right.path_editing {
                     this.left.path_editing = false;
                     this.right.path_editing = false;
@@ -8813,11 +10063,11 @@ impl Render for SlufyWorkspace {
             }))
             .child(self.render_title_bar(cx))
             .child(render_menu_toolbar(self, cx))
-            .child(self.render_volume_bar(cx))
             .child(div().flex_1().min_h_0().w_full().child(main_area))
             .children(command_bar)
             .child(self.render_bottom_bar(cx))
             .children(progress_overlay)
+            .children(drive_popover_overlay)
             .children(nav_overlay_el)
             .children(palette_overlay)
             .children(confirm_overlay)

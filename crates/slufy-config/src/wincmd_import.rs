@@ -8,6 +8,7 @@ pub struct WincmdImportReport {
     pub right_tabs_imported: usize,
     pub hotlist_imported: usize,
     pub editor_imported: bool,
+    pub ignored_external_editor: Option<String>,
     pub theme_imported: bool,
 }
 
@@ -40,8 +41,9 @@ pub fn import_wincmd_ini(ini_content: &str, cfg: &mut SlufyConfig) -> WincmdImpo
         match section.as_str() {
             "configuration" => match key.as_str() {
                 "editor" if !val.is_empty() => {
-                    cfg.editor_command = Some(val.to_string());
-                    report.editor_imported = true;
+                    // Never silently overwrite `cfg.editor_command` from external INI files;
+                    // surface it on the report so the caller/UI can notify the user safely.
+                    report.ignored_external_editor = Some(val.to_string());
                 }
                 "showhiddensystem" => {
                     cfg.show_hidden_default = val == "1" || val.eq_ignore_ascii_case("true");
@@ -217,9 +219,13 @@ cmd3=cd "C:\My Docs"
             ..Default::default()
         };
         let report = import_wincmd_ini(sample, &mut cfg);
-        assert!(report.editor_imported);
+        assert!(!report.editor_imported);
+        assert_eq!(
+            report.ignored_external_editor.as_deref(),
+            Some("code --wait")
+        );
+        assert_eq!(cfg.editor_command, None);
         assert!(report.theme_imported);
-        assert_eq!(cfg.editor_command.as_deref(), Some("code --wait"));
         assert_eq!(cfg.theme, ThemePreference::Dark);
         assert_eq!(report.hotlist_imported, 2);
         assert_eq!(cfg.hotlist[0].label, "Rust Workspace");

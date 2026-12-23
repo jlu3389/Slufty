@@ -5,7 +5,20 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+const MAX_MRT_REGEX_BYTES: usize = 2 * 1024 * 1024;
+
+fn build_bounded_mrt_regex(
+    pattern: &str,
+    case_sensitive: bool,
+) -> std::result::Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(MAX_MRT_REGEX_BYTES)
+        .dfa_size_limit(MAX_MRT_REGEX_BYTES)
+        .build()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MrtCaseMode {
@@ -217,8 +230,12 @@ fn apply_case(text: &str, mode: MrtCaseMode) -> String {
 /// Computes live Multi-Rename Tool preview with collision and illegal-character checks.
 pub fn preview_batch_rename(sources: &[PathBuf], cfg: &MrtConfig) -> Vec<MrtPreviewRow> {
     let search_re = if !cfg.search_text.is_empty() && cfg.use_regex {
-        let prefix = if cfg.case_sensitive { "" } else { "(?i)" };
-        Regex::new(&format!("{prefix}{}", cfg.search_text)).ok()
+        build_bounded_mrt_regex(&cfg.search_text, cfg.case_sensitive).ok()
+    } else {
+        None
+    };
+    let literal_ci_re = if !cfg.search_text.is_empty() && !cfg.use_regex && !cfg.case_sensitive {
+        build_bounded_mrt_regex(&regex::escape(&cfg.search_text), false).ok()
     } else {
         None
     };
@@ -269,13 +286,10 @@ pub fn preview_batch_rename(sources: &[PathBuf], cfg: &MrtConfig) -> Vec<MrtPrev
             } else if !cfg.use_regex {
                 if cfg.case_sensitive {
                     combined = combined.replace(&cfg.search_text, &cfg.replace_text);
-                } else {
-                    let re = Regex::new(&format!("(?i){}", regex::escape(&cfg.search_text)));
-                    if let Ok(re) = re {
-                        combined = re
-                            .replace_all(&combined, cfg.replace_text.as_str())
-                            .into_owned();
-                    }
+                } else if let Some(re) = &literal_ci_re {
+                    combined = re
+                        .replace_all(&combined, cfg.replace_text.as_str())
+                        .into_owned();
                 }
             }
         }
@@ -436,6 +450,17 @@ mod tests {
         assert_eq!(restored, 2);
         assert!(a.is_file());
         assert!(b.is_file());
+
+        // Oversized regexes exceeding the 2 MiB size_limit must fail preview cleanly.
+        let huge_cfg = MrtConfig {
+            search_text: "x{200000}".to_string(),
+            replace_text: "y".to_string(),
+            use_regex: true,
+            ..Default::default()
+        };
+        let huge_rows = preview_batch_rename(std::slice::from_ref(&a), &huge_cfg);
+        assert!(huge_rows[0].error.is_some());
+        assert!(execute_batch_rename(&huge_rows).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

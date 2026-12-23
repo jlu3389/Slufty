@@ -158,6 +158,10 @@ pub fn list_volumes() -> Vec<VolumeInfo> {
 }
 
 pub fn format_count(n: usize) -> String {
+    format_u64_commas(n as u64)
+}
+
+fn format_u64_commas(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (ix, ch) in s.chars().enumerate() {
@@ -167,6 +171,54 @@ pub fn format_count(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ByteFormatMode {
+    #[default]
+    Binary,
+    Decimal,
+    Exact,
+}
+
+pub fn format_bytes_mode(bytes: u64, mode: ByteFormatMode) -> String {
+    match mode {
+        ByteFormatMode::Binary => {
+            const UNITS: &[&str] = &["B", "KiB", "MiB", "GiB", "TiB"];
+            if bytes < 1024 {
+                return format!("{bytes} B");
+            }
+            let mut value = bytes as f64;
+            let mut unit_ix = 0;
+            while value >= 1024.0 && unit_ix + 1 < UNITS.len() {
+                value /= 1024.0;
+                unit_ix += 1;
+            }
+            if value >= 100.0 {
+                format!("{value:.0} {}", UNITS[unit_ix])
+            } else {
+                format!("{value:.1} {}", UNITS[unit_ix])
+            }
+        }
+        ByteFormatMode::Decimal => {
+            const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
+            if bytes < 1000 {
+                return format!("{bytes} B");
+            }
+            let mut value = bytes as f64;
+            let mut unit_ix = 0;
+            while value >= 1000.0 && unit_ix + 1 < UNITS.len() {
+                value /= 1000.0;
+                unit_ix += 1;
+            }
+            if value >= 100.0 {
+                format!("{value:.0} {}", UNITS[unit_ix])
+            } else {
+                format!("{value:.1} {}", UNITS[unit_ix])
+            }
+        }
+        ByteFormatMode::Exact => format!("{} B", format_u64_commas(bytes)),
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
@@ -185,6 +237,181 @@ pub fn format_bytes(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[unit_ix])
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeFormatMode {
+    #[default]
+    Relative,
+    Iso,
+}
+
+fn civil_days_from_ymd(year: i16, month: i8, day: i8) -> i64 {
+    let y = i64::from(year) - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = i64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn format_timestamp_mode_at(
+    epoch_secs: i64,
+    now_epoch_secs: i64,
+    tz: TimeZone,
+    mode: TimeFormatMode,
+    is_en: bool,
+) -> String {
+    if epoch_secs <= 0 {
+        return "—".to_string();
+    }
+    let Ok(ts) = Timestamp::from_second(epoch_secs) else {
+        return "—".to_string();
+    };
+    let zoned = ts.to_zoned_datetime(tz.clone());
+    match mode {
+        TimeFormatMode::Iso => format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            zoned.year(),
+            zoned.month(),
+            zoned.day(),
+            zoned.hour(),
+            zoned.minute()
+        ),
+        TimeFormatMode::Relative => {
+            let diff_secs = now_epoch_secs - epoch_secs;
+            if (-60..60).contains(&diff_secs) {
+                return if is_en {
+                    "Just now".to_string()
+                } else {
+                    "刚刚".to_string()
+                };
+            }
+            if (60..3600).contains(&diff_secs) {
+                let mins = diff_secs / 60;
+                return if is_en {
+                    format!("{mins}m ago")
+                } else {
+                    format!("{mins} 分钟前")
+                };
+            }
+            if diff_secs >= 3600
+                && let Ok(now_ts) = Timestamp::from_second(now_epoch_secs)
+            {
+                let now_zoned = now_ts.to_zoned_datetime(tz);
+                let today_days =
+                    civil_days_from_ymd(now_zoned.year(), now_zoned.month(), now_zoned.day());
+                let entry_days = civil_days_from_ymd(zoned.year(), zoned.month(), zoned.day());
+                let day_diff = today_days - entry_days;
+                if day_diff == 0 {
+                    return if is_en {
+                        format!("Today {:02}:{:02}", zoned.hour(), zoned.minute())
+                    } else {
+                        format!("今天 {:02}:{:02}", zoned.hour(), zoned.minute())
+                    };
+                }
+                if day_diff == 1 {
+                    return if is_en {
+                        "Yesterday".to_string()
+                    } else {
+                        "昨天".to_string()
+                    };
+                }
+                if (2..=6).contains(&day_diff) {
+                    return if is_en {
+                        format!("{day_diff}d ago")
+                    } else {
+                        format!("{day_diff} 天前")
+                    };
+                }
+            }
+            format!(
+                "{:04}-{:02}-{:02}",
+                zoned.year(),
+                zoned.month(),
+                zoned.day()
+            )
+        }
+    }
+}
+
+pub fn format_timestamp_mode(epoch_secs: i64, mode: TimeFormatMode, is_en: bool) -> String {
+    let now_epoch_secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_timestamp_mode_at(epoch_secs, now_epoch_secs, TimeZone::system(), mode, is_en)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelFilterMode {
+    #[default]
+    Fuzzy,
+    Substring,
+    Wildcard,
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| {
+            w.iter()
+                .zip(n)
+                .all(|(hc, &nc)| hc.to_ascii_lowercase() == nc)
+        });
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
+    let mut p_ix = 0usize;
+    let mut t_ix = 0usize;
+    let mut star_ix: Option<usize> = None;
+    let mut match_t_ix = 0usize;
+
+    while t_ix < text.len() {
+        if p_ix < pattern.len() && (pattern[p_ix] == '?' || pattern[p_ix] == text[t_ix]) {
+            p_ix += 1;
+            t_ix += 1;
+        } else if p_ix < pattern.len() && pattern[p_ix] == '*' {
+            star_ix = Some(p_ix);
+            p_ix += 1;
+            match_t_ix = t_ix;
+        } else if let Some(s_ix) = star_ix {
+            p_ix = s_ix + 1;
+            match_t_ix += 1;
+            t_ix = match_t_ix;
+        } else {
+            return false;
+        }
+    }
+
+    while p_ix < pattern.len() && pattern[p_ix] == '*' {
+        p_ix += 1;
+    }
+    p_ix == pattern.len()
+}
+
+fn cmp_str_lex_ci(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        return a
+            .bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+            .then_with(|| a.cmp(b));
+    }
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+        .then_with(|| a.cmp(b))
 }
 
 fn format_timestamp(epoch_secs: i64) -> String {
@@ -231,26 +458,62 @@ fn is_hidden_entry(name: &str, _metadata: &fs::Metadata) -> bool {
     name.starts_with('.')
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 /// Validates a single filename/directory component at the trust boundary to block
-/// path traversal (`..`, `/`, `\`), reserved control chars, and empty names.
+/// path traversal (`..`, `/`, `\`), reserved control chars, trailing dots/spaces,
+/// Windows reserved device names, and empty names.
 pub fn validate_single_component_name(raw: &str) -> Result<&str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         bail!("名称不能为空");
     }
-    if trimmed == "." || trimmed == ".." {
+    let candidate = raw.trim_start_matches(' ');
+    if candidate == "." || candidate == ".." {
         bail!("不能使用保留目录名 '.' 或 '..'");
     }
-    if trimmed.contains(['/', '\\', '\0']) {
+    if candidate.ends_with(' ') || candidate.ends_with('.') {
+        bail!("名称不能以空格或句点结尾");
+    }
+    if candidate.contains(['/', '\\', '\0']) {
         bail!("名称中不能包含路径分隔符");
     }
-    if trimmed
+    if candidate
         .chars()
         .any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control())
     {
         bail!("名称包含操作系统禁止的特殊字符");
     }
-    Ok(trimmed)
+    if is_windows_reserved_device_name(candidate) {
+        bail!("不能使用系统保留设备名称");
+    }
+    Ok(candidate)
 }
 
 /// Splits a directory path into clickable breadcrumb `(label, target_path)` segments.
@@ -359,6 +622,9 @@ pub struct TabSession {
     pub sort_col: SortColumn,
     pub sort_asc: bool,
     pub show_hidden: bool,
+    pub dirs_first: bool,
+    pub natural_sort: bool,
+    pub filter_mode: PanelFilterMode,
     pub history_back: Vec<PathBuf>,
     pub history_fwd: Vec<PathBuf>,
     pub last_load_ms: f64,
@@ -386,6 +652,9 @@ impl TabSession {
             sort_col: SortColumn::Name,
             sort_asc: true,
             show_hidden: true,
+            dirs_first: true,
+            natural_sort: true,
+            filter_mode: PanelFilterMode::Fuzzy,
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             last_load_ms: 0.0,
@@ -787,11 +1056,102 @@ impl TabSession {
         }
     }
 
+    pub fn set_dirs_first(
+        &mut self,
+        dirs_first: bool,
+        matcher: &mut Matcher,
+        scratch: &mut Vec<char>,
+    ) {
+        if self.dirs_first == dirs_first {
+            return;
+        }
+        let focused_entry_ix = self.focused_entry_index();
+        self.dirs_first = dirs_first;
+        self.rebuild_visible(matcher, scratch);
+        if let Some(target_ix) = focused_entry_ix
+            && let Some(pos) = self.visible_indices.iter().position(|&ix| ix == target_ix)
+        {
+            self.cursor = pos;
+        }
+    }
+
+    pub fn set_natural_sort(
+        &mut self,
+        natural_sort: bool,
+        matcher: &mut Matcher,
+        scratch: &mut Vec<char>,
+    ) {
+        if self.natural_sort == natural_sort {
+            return;
+        }
+        let focused_entry_ix = self.focused_entry_index();
+        self.natural_sort = natural_sort;
+        self.rebuild_visible(matcher, scratch);
+        if let Some(target_ix) = focused_entry_ix
+            && let Some(pos) = self.visible_indices.iter().position(|&ix| ix == target_ix)
+        {
+            self.cursor = pos;
+        }
+    }
+
+    pub fn set_filter_mode(
+        &mut self,
+        filter_mode: PanelFilterMode,
+        matcher: &mut Matcher,
+        scratch: &mut Vec<char>,
+    ) {
+        if self.filter_mode == filter_mode {
+            return;
+        }
+        let focused_entry_ix = self.focused_entry_index();
+        self.filter_mode = filter_mode;
+        self.rebuild_visible(matcher, scratch);
+        if let Some(target_ix) = focused_entry_ix
+            && let Some(pos) = self.visible_indices.iter().position(|&ix| ix == target_ix)
+        {
+            self.cursor = pos;
+        }
+    }
+
+    pub fn set_list_options(
+        &mut self,
+        dirs_first: bool,
+        natural_sort: bool,
+        filter_mode: PanelFilterMode,
+        matcher: &mut Matcher,
+        scratch: &mut Vec<char>,
+    ) {
+        if self.dirs_first == dirs_first
+            && self.natural_sort == natural_sort
+            && self.filter_mode == filter_mode
+        {
+            return;
+        }
+        let focused_entry_ix = self.focused_entry_index();
+        self.dirs_first = dirs_first;
+        self.natural_sort = natural_sort;
+        self.filter_mode = filter_mode;
+        self.rebuild_visible(matcher, scratch);
+        if let Some(target_ix) = focused_entry_ix
+            && let Some(pos) = self.visible_indices.iter().position(|&ix| ix == target_ix)
+        {
+            self.cursor = pos;
+        }
+    }
+
     pub fn rebuild_visible(&mut self, matcher: &mut Matcher, scratch: &mut Vec<char>) {
         let started = Instant::now();
         let trimmed = self.filter_query.trim();
-        let pattern = (!trimmed.is_empty())
+        let filter_mode = self.filter_mode;
+        let fuzzy_pattern = (!trimmed.is_empty() && filter_mode == PanelFilterMode::Fuzzy)
             .then(|| Pattern::parse(trimmed, CaseMatching::Ignore, Normalization::Smart));
+        let needle_lower = (!trimmed.is_empty() && filter_mode != PanelFilterMode::Fuzzy)
+            .then(|| trimmed.to_lowercase());
+        let wildcard_chars: Option<Vec<char>> = needle_lower.as_ref().and_then(|lower| {
+            (filter_mode == PanelFilterMode::Wildcard
+                && (lower.contains('*') || lower.contains('?')))
+            .then(|| lower.chars().collect())
+        });
 
         let mut indices: Vec<u32> = Vec::with_capacity(self.entries.len());
         for (ix, entry) in self.entries.iter().enumerate() {
@@ -802,19 +1162,54 @@ impl TabSession {
             if !self.show_hidden && entry.is_hidden {
                 continue;
             }
-            if let Some(pat) = &pattern
-                && pat
-                    .score(Utf32Str::new(&entry.name, scratch), matcher)
-                    .is_none()
-            {
-                continue;
+            if !trimmed.is_empty() {
+                let matched = match filter_mode {
+                    PanelFilterMode::Fuzzy => fuzzy_pattern.as_ref().is_none_or(|pat| {
+                        pat.score(Utf32Str::new(&entry.name, scratch), matcher)
+                            .is_some()
+                    }),
+                    PanelFilterMode::Substring => needle_lower
+                        .as_deref()
+                        .is_none_or(|needle| contains_case_insensitive(&entry.name, needle)),
+                    PanelFilterMode::Wildcard => {
+                        if let Some(pat_chars) = &wildcard_chars {
+                            scratch.clear();
+                            scratch.extend(entry.name.chars().flat_map(char::to_lowercase));
+                            wildcard_match_chars(pat_chars, scratch)
+                        } else {
+                            needle_lower
+                                .as_deref()
+                                .is_none_or(|needle| contains_case_insensitive(&entry.name, needle))
+                        }
+                    }
+                };
+                if !matched {
+                    continue;
+                }
             }
             indices.push(ix as u32);
         }
 
         let sort_col = self.sort_col;
         let sort_asc = self.sort_asc;
+        let dirs_first = self.dirs_first;
+        let natural_sort = self.natural_sort;
         let entries = &self.entries;
+
+        let cmp_name = |a: &DirEntry, b: &DirEntry| -> Ordering {
+            if natural_sort {
+                a.sort_name.cmp(&b.sort_name)
+            } else {
+                cmp_str_lex_ci(&a.name, &b.name)
+            }
+        };
+        let cmp_ext = |a: &DirEntry, b: &DirEntry| -> Ordering {
+            if natural_sort {
+                a.sort_ext.cmp(&b.sort_ext)
+            } else {
+                cmp_str_lex_ci(&a.ext, &b.ext)
+            }
+        };
 
         indices.sort_by(|&a_ix, &b_ix| {
             let a = &entries[a_ix as usize];
@@ -827,27 +1222,22 @@ impl TabSession {
                 return Ordering::Greater;
             }
 
-            // Directories always group above regular files, matching Total Commander convention.
-            match (a.kind.is_dir_like(), b.kind.is_dir_like()) {
-                (true, false) => return Ordering::Less,
-                (false, true) => return Ordering::Greater,
-                _ => {}
+            if dirs_first {
+                match (a.kind.is_dir_like(), b.kind.is_dir_like()) {
+                    (true, false) => return Ordering::Less,
+                    (false, true) => return Ordering::Greater,
+                    _ => {}
+                }
             }
 
             let ord = match sort_col {
-                SortColumn::Name => a.sort_name.cmp(&b.sort_name),
-                SortColumn::Extension => a
-                    .sort_ext
-                    .cmp(&b.sort_ext)
-                    .then_with(|| a.sort_name.cmp(&b.sort_name)),
-                SortColumn::Size => a
-                    .size
-                    .cmp(&b.size)
-                    .then_with(|| a.sort_name.cmp(&b.sort_name)),
+                SortColumn::Name => cmp_name(a, b),
+                SortColumn::Extension => cmp_ext(a, b).then_with(|| cmp_name(a, b)),
+                SortColumn::Size => a.size.cmp(&b.size).then_with(|| cmp_name(a, b)),
                 SortColumn::Modified => a
                     .modified_epoch_secs
                     .cmp(&b.modified_epoch_secs)
-                    .then_with(|| a.sort_name.cmp(&b.sort_name)),
+                    .then_with(|| cmp_name(a, b)),
             };
 
             if sort_asc { ord } else { ord.reverse() }
@@ -1093,6 +1483,9 @@ impl TabSession {
 pub struct PanelState {
     pub tabs: Vec<TabSession>,
     pub active_tab: usize,
+    pub dirs_first: bool,
+    pub natural_sort: bool,
+    pub filter_mode: PanelFilterMode,
     matcher: Matcher,
     scratch: Vec<char>,
 }
@@ -1105,6 +1498,9 @@ impl PanelState {
         Self {
             tabs: vec![first_tab],
             active_tab: 0,
+            dirs_first: true,
+            natural_sort: true,
+            filter_mode: PanelFilterMode::Fuzzy,
             matcher,
             scratch,
         }
@@ -1122,19 +1518,74 @@ impl PanelState {
         f(tab, &mut self.matcher, &mut self.scratch)
     }
 
+    pub fn set_dirs_first(&mut self, dirs_first: bool) {
+        self.dirs_first = dirs_first;
+        for tab in &mut self.tabs {
+            tab.set_dirs_first(dirs_first, &mut self.matcher, &mut self.scratch);
+        }
+    }
+
+    pub fn set_natural_sort(&mut self, natural_sort: bool) {
+        self.natural_sort = natural_sort;
+        for tab in &mut self.tabs {
+            tab.set_natural_sort(natural_sort, &mut self.matcher, &mut self.scratch);
+        }
+    }
+
+    pub fn set_filter_mode(&mut self, filter_mode: PanelFilterMode) {
+        self.filter_mode = filter_mode;
+        for tab in &mut self.tabs {
+            tab.set_filter_mode(filter_mode, &mut self.matcher, &mut self.scratch);
+        }
+    }
+
+    pub fn set_list_options(
+        &mut self,
+        dirs_first: bool,
+        natural_sort: bool,
+        filter_mode: PanelFilterMode,
+    ) {
+        self.dirs_first = dirs_first;
+        self.natural_sort = natural_sort;
+        self.filter_mode = filter_mode;
+        for tab in &mut self.tabs {
+            tab.set_list_options(
+                dirs_first,
+                natural_sort,
+                filter_mode,
+                &mut self.matcher,
+                &mut self.scratch,
+            );
+        }
+    }
+
     pub fn open_new_tab(&mut self) {
         let dir = self.tab().current_dir.clone();
         self.open_tab_at(dir);
     }
 
     pub fn open_tab_at(&mut self, dir: PathBuf) {
-        let new_tab = TabSession::new(dir, &mut self.matcher, &mut self.scratch);
+        let mut new_tab = TabSession::new(dir, &mut self.matcher, &mut self.scratch);
+        new_tab.set_list_options(
+            self.dirs_first,
+            self.natural_sort,
+            self.filter_mode,
+            &mut self.matcher,
+            &mut self.scratch,
+        );
         self.tabs.push(new_tab);
         self.active_tab = self.tabs.len() - 1;
     }
 
     pub fn open_tab_in_background(&mut self, dir: PathBuf) {
-        let new_tab = TabSession::new(dir, &mut self.matcher, &mut self.scratch);
+        let mut new_tab = TabSession::new(dir, &mut self.matcher, &mut self.scratch);
+        new_tab.set_list_options(
+            self.dirs_first,
+            self.natural_sort,
+            self.filter_mode,
+            &mut self.matcher,
+            &mut self.scratch,
+        );
         self.tabs.push(new_tab);
     }
 
@@ -1238,10 +1689,36 @@ mod tests {
     #[test]
     fn validates_single_component_names_against_traversal() {
         assert!(validate_single_component_name("report_2026.md").is_ok());
+        assert!(validate_single_component_name(".gitignore").is_ok());
         assert!(validate_single_component_name("..").is_err());
+        assert!(validate_single_component_name(".").is_err());
         assert!(validate_single_component_name("../secret").is_err());
         assert!(validate_single_component_name("sub\\dir").is_err());
         assert!(validate_single_component_name("bad:name").is_err());
+        // Trailing dots and trailing spaces
+        assert!(validate_single_component_name("trailing_dot.").is_err());
+        assert!(validate_single_component_name("trailing_dots...").is_err());
+        assert!(validate_single_component_name("trailing_space ").is_err());
+        assert!(validate_single_component_name("both. ").is_err());
+        // Windows reserved device names (case-insensitive, bare or with extensions)
+        for reserved in [
+            "CON",
+            "con",
+            "PRN",
+            "aux.txt",
+            "NUL.tar.gz",
+            "com1",
+            "COM9.log",
+            "lpt1.doc",
+            "LPT9",
+        ] {
+            assert!(
+                validate_single_component_name(reserved).is_err(),
+                "expected reserved name `{reserved}` to be rejected"
+            );
+        }
+        assert!(validate_single_component_name("CONSOLE.txt").is_ok());
+        assert!(validate_single_component_name("COM10.txt").is_ok());
     }
 
     #[test]
@@ -1329,5 +1806,197 @@ mod tests {
         assert!(total_bytes >= 4096);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn byte_and_timestamp_format_modes_work() {
+        assert_eq!(format_bytes_mode(512, ByteFormatMode::Binary), "512 B");
+        assert_eq!(format_bytes_mode(2048, ByteFormatMode::Binary), "2.0 KiB");
+        assert_eq!(
+            format_bytes_mode(1_048_576, ByteFormatMode::Binary),
+            "1.0 MiB"
+        );
+        assert_eq!(
+            format_bytes_mode(1_500_000, ByteFormatMode::Decimal),
+            "1.5 MB"
+        );
+        assert_eq!(format_bytes_mode(12_345, ByteFormatMode::Exact), "12,345 B");
+
+        let tz = TimeZone::UTC;
+        // 2026-12-23 15:30:00 UTC
+        let now = 1_798_039_800i64;
+        assert_eq!(
+            format_timestamp_mode_at(0, now, tz.clone(), TimeFormatMode::Relative, false),
+            "—"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(now - 10, now, tz.clone(), TimeFormatMode::Relative, false),
+            "刚刚"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(now - 10, now, tz.clone(), TimeFormatMode::Relative, true),
+            "Just now"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 14 * 60,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                false
+            ),
+            "14 分钟前"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 14 * 60,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                true
+            ),
+            "14m ago"
+        );
+        // 4 hours 10 mins earlier same day -> 11:20
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - (4 * 3600 + 10 * 60),
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                false
+            ),
+            "今天 11:20"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - (4 * 3600 + 10 * 60),
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                true
+            ),
+            "Today 11:20"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 86_400,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                false
+            ),
+            "昨天"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 86_400,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                true
+            ),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 3 * 86_400,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                false
+            ),
+            "3 天前"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 3 * 86_400,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                true
+            ),
+            "3d ago"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(
+                now - 10 * 86_400,
+                now,
+                tz.clone(),
+                TimeFormatMode::Relative,
+                false
+            ),
+            "2026-12-13"
+        );
+        assert_eq!(
+            format_timestamp_mode_at(now, now, tz, TimeFormatMode::Iso, false),
+            "2026-12-23 15:30"
+        );
+    }
+
+    #[test]
+    fn panel_dirs_first_natural_sort_and_filter_modes_work() {
+        let cwd = std::env::current_dir().unwrap();
+        let mut panel = PanelState::new(cwd);
+        panel.with_active_tab(|tab, m, s| {
+            let items = vec![
+                DirEntry::from_virtual("file10.rs".into(), "file10.rs".into(), false, 10, 100),
+                DirEntry::from_virtual("file2.rs".into(), "file2.rs".into(), false, 20, 100),
+                DirEntry::from_virtual("zeta_dir".into(), "zeta_dir".into(), true, 0, 100),
+                DirEntry::from_virtual("alpha.toml".into(), "alpha.toml".into(), false, 30, 100),
+            ];
+            tab.load_virtual_entries(
+                VirtualPaneMode::BranchView {
+                    root: PathBuf::from("."),
+                },
+                items,
+                m,
+                s,
+            );
+        });
+
+        let visible_names = |p: &PanelState| -> Vec<String> {
+            let t = p.tab();
+            t.visible_indices
+                .iter()
+                .map(|&ix| t.entries[ix as usize].name.clone())
+                .collect()
+        };
+
+        // Default: dirs_first=true, natural_sort=true -> `..`, `zeta_dir`, `alpha.toml`, `file2.rs`, `file10.rs`
+        assert_eq!(
+            visible_names(&panel),
+            vec!["..", "zeta_dir", "alpha.toml", "file2.rs", "file10.rs"]
+        );
+
+        // Disable natural_sort -> `file10.rs` comes before `file2.rs`
+        panel.set_natural_sort(false);
+        assert_eq!(
+            visible_names(&panel),
+            vec!["..", "zeta_dir", "alpha.toml", "file10.rs", "file2.rs"]
+        );
+
+        // Disable dirs_first -> `zeta_dir` sorts alphabetically after `file2.rs`
+        panel.set_dirs_first(false);
+        assert_eq!(
+            visible_names(&panel),
+            vec!["..", "alpha.toml", "file10.rs", "file2.rs", "zeta_dir"]
+        );
+
+        // Restore natural sort + dirs_first and test Fuzzy vs Substring vs Wildcard
+        panel.set_list_options(true, true, PanelFilterMode::Fuzzy);
+        panel.with_active_tab(|tab, m, s| tab.set_filter("f10rs".to_string(), m, s));
+        assert_eq!(visible_names(&panel), vec!["..", "file10.rs"]);
+
+        panel.set_filter_mode(PanelFilterMode::Substring);
+        assert_eq!(visible_names(&panel), vec![".."]);
+        panel.with_active_tab(|tab, m, s| tab.set_filter("ILE10".to_string(), m, s));
+        assert_eq!(visible_names(&panel), vec!["..", "file10.rs"]);
+
+        panel.set_filter_mode(PanelFilterMode::Wildcard);
+        panel.with_active_tab(|tab, m, s| tab.set_filter("*.rs".to_string(), m, s));
+        assert_eq!(visible_names(&panel), vec!["..", "file2.rs", "file10.rs"]);
+        panel.with_active_tab(|tab, m, s| tab.set_filter("file?.rs".to_string(), m, s));
+        assert_eq!(visible_names(&panel), vec!["..", "file2.rs"]);
     }
 }

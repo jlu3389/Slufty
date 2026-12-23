@@ -12,6 +12,5 @@ anyhow.workspace = true
 encoding_rs.workspace = true
 image.workspace = true
 jiff.workspace = true
-memmap2.workspace = true
 nucleo-matcher.workspace = true
 sysinfo.workspace = true

@@ -9,8 +9,11 @@ use gpui_kit::{
 };
 use slufy_config::{SlufyConfig, ThemePreference, default_config_path};
 use slufy_core::CommandId;
-use slufy_platform::{DEFAULT_INSTANCE_IPC_PORT, InstanceAcquireResult, try_acquire_or_handoff};
-use slufy_ui::{SlufyWorkspace, init_ui};
+use slufy_platform::{
+    InstanceAcquireResult, detect_system_dark_mode, harden_process_search_path,
+    try_acquire_or_handoff_authenticated,
+};
+use slufy_ui::{SlufyWorkspace, apply_custom_key_bindings, init_ui};
 
 #[derive(Debug, Default)]
 struct CliOptions {
@@ -64,21 +67,8 @@ fn parse_cli_args<I: IntoIterator<Item = String>>(iter: I) -> CliOptions {
 }
 
 fn main() {
+    harden_process_search_path();
     let cli = parse_cli_args(std::env::args().skip(1));
-    let _instance_guard = if cli.single_instance && cli.demo_mode.is_none() {
-        let payload = cli
-            .left_dir
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "focus".to_string());
-        match try_acquire_or_handoff(DEFAULT_INSTANCE_IPC_PORT, &payload) {
-            Ok(InstanceAcquireResult::HandedOffToPrimary) => return,
-            Ok(InstanceAcquireResult::Primary(guard)) => Some(guard),
-            Err(_) => None,
-        }
-    } else {
-        None
-    };
     let persist_config =
         cli.demo_mode.is_none() && cli.left_dir.is_none() && cli.right_dir.is_none();
     let cfg_path = cli
@@ -91,13 +81,39 @@ fn main() {
         SlufyConfig::default()
     };
 
+    let use_single_instance =
+        (cli.single_instance || initial_cfg.single_instance_default) && cli.demo_mode.is_none();
+    let _instance_guard = if use_single_instance {
+        let payload = cli
+            .left_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "focus".to_string());
+        let lock_path = cfg_path.with_file_name("instance.lock");
+        match try_acquire_or_handoff_authenticated(&lock_path, &payload) {
+            Ok(InstanceAcquireResult::HandedOffToPrimary) => return,
+            Ok(InstanceAcquireResult::Primary(guard)) => Some(guard),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             init_ui(cx);
+            apply_custom_key_bindings(&initial_cfg.custom_shortcuts, cx);
             let initial_theme = match initial_cfg.theme {
                 ThemePreference::Light => ThemeMode::Light,
-                ThemePreference::Dark | ThemePreference::System => ThemeMode::Dark,
+                ThemePreference::Dark => ThemeMode::Dark,
+                ThemePreference::System => {
+                    if detect_system_dark_mode() {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    }
+                }
             };
             Theme::change(initial_theme, None, cx);
             Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);

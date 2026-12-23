@@ -107,6 +107,18 @@ pub struct UiStrings {
     pub vol_total: &'static str,
     pub read_label: &'static str,
     pub view_label: &'static str,
+    pub sidebar: &'static str,
+    pub sidebar_favorites: &'static str,
+    pub sidebar_drives: &'static str,
+    pub sidebar_remote: &'static str,
+    pub source_pane_badge: &'static str,
+    pub target_pane_badge: &'static str,
+    pub command_hub_placeholder: &'static str,
+    pub settings_center: &'static str,
+    pub settings_autosave_hint: &'static str,
+    pub reset_label: &'static str,
+    pub collapse_label: &'static str,
+    pub cancel_label: &'static str,
 }
 
 pub const ZH_CN: UiStrings = UiStrings {
@@ -192,6 +204,18 @@ pub const ZH_CN: UiStrings = UiStrings {
     vol_total: "共",
     read_label: "读取",
     view_label: "视图",
+    sidebar: "侧边栏",
+    sidebar_favorites: "收藏目录",
+    sidebar_drives: "磁盘设备",
+    sidebar_remote: "远程挂载",
+    source_pane_badge: "源面板",
+    target_pane_badge: "目标面板",
+    command_hub_placeholder: "搜索文件、命令或直接切换设置...",
+    settings_center: "设置中心",
+    settings_autosave_hint: "所有更改即时生效并自动保存至 config.toml",
+    reset_label: "重置",
+    collapse_label: "收起",
+    cancel_label: "取消",
 };
 
 pub const EN_US: UiStrings = UiStrings {
@@ -277,6 +301,18 @@ pub const EN_US: UiStrings = UiStrings {
     vol_total: "total",
     read_label: "Read",
     view_label: "View",
+    sidebar: "Sidebar",
+    sidebar_favorites: "Favorites",
+    sidebar_drives: "Drives",
+    sidebar_remote: "Remote Sites",
+    source_pane_badge: "Source",
+    target_pane_badge: "Target",
+    command_hub_placeholder: "Search files, commands, or toggle settings...",
+    settings_center: "Settings Center",
+    settings_autosave_hint: "Changes apply instantly and auto-save to config.toml",
+    reset_label: "Reset",
+    collapse_label: "Collapse",
+    cancel_label: "Cancel",
 };
 
 pub fn strings_for(locale: Locale) -> &'static UiStrings {

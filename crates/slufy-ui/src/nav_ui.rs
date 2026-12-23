@@ -24,7 +24,7 @@ use slufy_core::{
 };
 use slufy_i18n::{Locale, tr};
 
-use crate::workspace::SlufyWorkspace;
+use crate::{sidebar_ui::localize_hotlist_label, workspace::SlufyWorkspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum NavOverlayKind {
@@ -37,6 +37,261 @@ pub(crate) struct NavOverlayState {
     pub cursor: usize,
     pub focus_handle: FocusHandle,
     pub scroll_handle: UniformListScrollHandle,
+}
+
+/// Compact Drive Switcher Pill (`C: ▾` / `I: ▾` / `/ ▾`) placed at the left of each pane's
+/// path/breadcrumb bar. Clicking opens the lightweight anchored Drive Popover below.
+pub(crate) fn render_drive_pill(
+    side: PanelSide,
+    short_label: &str,
+    is_open: bool,
+    cx: &mut Context<SlufyWorkspace>,
+) -> AnyElement {
+    let theme = cx.theme().colors;
+    let side_ix = if side == PanelSide::Left { 0usize } else { 1 };
+
+    h_flex()
+        .id(("drive-pill", side_ix))
+        .flex_none()
+        .h(px(26.0))
+        .px_2()
+        .gap_1()
+        .items_center()
+        .rounded(px(6.0))
+        .bg(theme.background)
+        .border_1()
+        .border_color(if is_open { theme.blue } else { theme.border })
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme.blue).bg(theme.secondary_hover))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.toggle_drive_popover(side, window, cx);
+            }),
+        )
+        .child(
+            Icon::new(LucideIcon::HardDrive)
+                .xsmall()
+                .text_color(if is_open {
+                    theme.blue
+                } else {
+                    theme.muted_foreground
+                }),
+        )
+        .child(
+            div()
+                .text_xs()
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(theme.foreground)
+                .child(short_label.to_string()),
+        )
+        .child(
+            Icon::new(LucideIcon::ChevronDown)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        )
+        .into_any_element()
+}
+
+/// Anchored Drive Switcher Popover rendered directly below the target pane's navigation bar,
+/// using a transparent click-away catcher instead of a dark full-window backdrop.
+pub(crate) fn render_drive_popover(
+    ws: &SlufyWorkspace,
+    side: PanelSide,
+    top_px: f32,
+    cx: &mut Context<SlufyWorkspace>,
+) -> AnyElement {
+    let theme = cx.theme().colors;
+    let mono_font = cx.theme().mono_font_family.clone();
+    let locale = ws.locale_value();
+    let pane_dir = ws.pane_current_dir(side);
+    let active_mount = ws
+        .volumes_ref()
+        .iter()
+        .filter(|v| pane_dir.starts_with(&v.mount_point))
+        .max_by_key(|v| v.mount_point.as_os_str().len())
+        .map(|v| v.mount_point.clone());
+
+    let mut rows = v_flex().gap_1();
+    let track_w: f32 = 240.0;
+    for (ix, vol) in ws.volumes_ref().iter().enumerate() {
+        let is_current = active_mount.as_ref().is_some_and(|m| m == &vol.mount_point);
+        let mount_target = vol.mount_point.clone();
+        let ratio = vol.used_ratio();
+        let fill_w = (track_w * ratio).round().clamp(3.0, track_w);
+        let bar_color = if ratio > 0.90 {
+            theme.warning
+        } else if is_current {
+            theme.blue
+        } else {
+            theme.secondary_foreground.alpha(0.55)
+        };
+        let cap_text = match locale {
+            Locale::ZhCn => format!(
+                "{} 可用 / {}",
+                ws.format_size_bytes(vol.available_bytes),
+                ws.format_size_bytes(vol.total_bytes)
+            ),
+            Locale::EnUs => format!(
+                "{} free / {}",
+                ws.format_size_bytes(vol.available_bytes),
+                ws.format_size_bytes(vol.total_bytes)
+            ),
+        };
+
+        rows = rows.child(
+            v_flex()
+                .id(("drive-pop-item", ix))
+                .w_full()
+                .px_2p5()
+                .py_1p5()
+                .gap_1()
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if is_current {
+                    theme.list_active
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| {
+                    if is_current {
+                        s
+                    } else {
+                        s.bg(theme.list_hover)
+                    }
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.close_drive_popover(window, cx);
+                        this.navigate_side_to(side, mount_target.clone(), window, cx);
+                    }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .min_w_0()
+                                .child(Icon::new(LucideIcon::HardDrive).xsmall().text_color(
+                                    if is_current {
+                                        theme.blue
+                                    } else {
+                                        theme.muted_foreground
+                                    },
+                                ))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .truncate()
+                                        .child(vol.display_name.clone()),
+                                ),
+                        )
+                        .when(is_current, |d| {
+                            d.child(Icon::new(LucideIcon::Check).xsmall().text_color(theme.blue))
+                        }),
+                )
+                .child(
+                    div()
+                        .w(px(track_w))
+                        .h(px(4.0))
+                        .rounded(px(2.0))
+                        .bg(theme.muted)
+                        .child(div().w(px(fill_w)).h_full().rounded(px(2.0)).bg(bar_color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(mono_font.clone())
+                        .text_color(theme.muted_foreground)
+                        .child(cap_text),
+                ),
+        );
+    }
+
+    let card = v_flex()
+        .id("drive-popover-card")
+        .w(px(268.0))
+        .p_2()
+        .gap_1p5()
+        .rounded(px(10.0))
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.blue.alpha(0.55))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            h_flex()
+                .px_1p5()
+                .pb_1()
+                .items_center()
+                .justify_between()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(theme.muted_foreground)
+                        .child(tr(locale, "切换磁盘卷", "Switch Drive / Volume")),
+                ),
+        )
+        .child(rows);
+
+    render_anchored_pane_layer(
+        "drive-popover-catcher",
+        ws.is_unified_sidebar_open(),
+        ws.is_vertical_split(),
+        side,
+        top_px,
+        card.into_any_element(),
+        cx.listener(|this, _, window, cx| {
+            this.close_drive_popover(window, cx);
+        }),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_anchored_pane_layer(
+    catcher_id: &'static str,
+    sidebar_open: bool,
+    vertical_split: bool,
+    target_side: PanelSide,
+    top_px: f32,
+    card: AnyElement,
+    on_dismiss: impl Fn(&gpui_kit::MouseDownEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let mut row = h_flex().w_full().items_start().pt(px(top_px));
+    if sidebar_open {
+        row = row.child(div().w(px(212.0)).flex_none());
+    }
+    if vertical_split || target_side == PanelSide::Left {
+        row = row
+            .child(div().flex_1().min_w_0().pl_3().child(card))
+            .child(div().flex_1().min_w_0());
+    } else {
+        row = row
+            .child(div().flex_1().min_w_0())
+            .child(div().flex_1().min_w_0().pl_3().child(card));
+    }
+
+    div()
+        .id(catcher_id)
+        .absolute()
+        .inset_0()
+        .bg(gpui_kit::transparent_black())
+        .on_mouse_down(MouseButton::Left, on_dismiss)
+        .child(row)
+        .into_any_element()
 }
 
 /// Renders either the clickable segmented breadcrumb bar or the editable path `Input`.
@@ -194,8 +449,7 @@ pub(crate) fn render_breadcrumb_or_input(
         .min_w_0()
         .overflow_hidden();
 
-    // Keep only the current directory (+ clickable `…` parent) in narrow 3-pane mode.
-    let max_visible = if compact_nav { 1 } else { 4 };
+    let max_visible = if compact_nav { 1 } else { 3 };
     let skip_count = seg_count.saturating_sub(max_visible);
     if skip_count > 0 {
         let parent_target = segments[skip_count - 1].1.clone();
@@ -231,7 +485,7 @@ pub(crate) fn render_breadcrumb_or_input(
             );
     }
 
-    let parent_max_w = if compact_nav { px(68.0) } else { px(110.0) };
+    let parent_max_w = if compact_nav { px(64.0) } else { px(100.0) };
     for (idx, (label, target_path)) in segments.into_iter().enumerate().skip(skip_count) {
         let is_last = idx + 1 == seg_count;
         let click_path = target_path.clone();
@@ -336,11 +590,15 @@ pub(crate) fn render_breadcrumb_or_input(
         .into_any_element()
 }
 
-/// Renders the Directory Hotlist or Directory History modal.
+/// Renders the Directory Hotlist (`Ctrl+D`) or Directory History (`Alt+Down`) as an anchored
+/// popover card positioned directly below the active pane's top header, with a transparent
+/// click-away catcher instead of a full-window dark modal backdrop.
 pub(crate) fn render_nav_overlay(
+    ws: &SlufyWorkspace,
     overlay: &NavOverlayState,
     hotlist: &[HotlistEntry],
     history: &[PathBuf],
+    top_px: f32,
     locale: Locale,
     cx: &mut Context<SlufyWorkspace>,
 ) -> AnyElement {
@@ -352,39 +610,37 @@ pub(crate) fn render_nav_overlay(
     let entity = cx.entity();
 
     let (title, icon, count) = match kind {
-        NavOverlayKind::Hotlist => (
-            match locale {
-                Locale::ZhCn => format!(
-                    "目录收藏热表 ({})",
-                    command_shortcut(CommandId::DIRECTORY_HOTLIST).unwrap_or("Ctrl+D")
-                ),
-                Locale::EnUs => format!(
-                    "Directory Hotlist ({})",
-                    command_shortcut(CommandId::DIRECTORY_HOTLIST).unwrap_or("Ctrl+D")
-                ),
-            },
-            LucideIcon::Star,
-            hotlist.len(),
-        ),
-        NavOverlayKind::History => (
-            match locale {
-                Locale::ZhCn => format!(
-                    "访问历史记录 ({})",
-                    command_shortcut(CommandId::DIRECTORY_HISTORY).unwrap_or("Alt+Down")
-                ),
-                Locale::EnUs => format!(
-                    "Directory History ({})",
-                    command_shortcut(CommandId::DIRECTORY_HISTORY).unwrap_or("Alt+Down")
-                ),
-            },
-            LucideIcon::Clock,
-            history.len(),
-        ),
+        NavOverlayKind::Hotlist => {
+            let key = ws
+                .effective_shortcut_label(CommandId::DIRECTORY_HOTLIST)
+                .unwrap_or_else(|| "Ctrl+D".to_string());
+            (
+                match locale {
+                    Locale::ZhCn => format!("目录收藏热表 ({key})"),
+                    Locale::EnUs => format!("Directory Hotlist ({key})"),
+                },
+                LucideIcon::Star,
+                hotlist.len(),
+            )
+        }
+        NavOverlayKind::History => {
+            let key = ws
+                .effective_shortcut_label(CommandId::DIRECTORY_HISTORY)
+                .unwrap_or_else(|| "Alt+Down".to_string());
+            (
+                match locale {
+                    Locale::ZhCn => format!("访问历史记录 ({key})"),
+                    Locale::EnUs => format!("Directory History ({key})"),
+                },
+                LucideIcon::Clock,
+                history.len(),
+            )
+        }
     };
 
     let list_body: AnyElement = if count == 0 {
         div()
-            .h(px(140.0))
+            .h(px(120.0))
             .flex()
             .items_center()
             .justify_center()
@@ -393,8 +649,8 @@ pub(crate) fn render_nav_overlay(
             .child(match kind {
                 NavOverlayKind::Hotlist => tr(
                     locale,
-                    "暂无收藏目录，可点击右上角“添加当前目录”",
-                    "No favorite folders yet — click \"Add Current Dir\" above",
+                    "暂无收藏目录，可点击右上角“收藏当前”",
+                    "No favorite folders yet — click \"Bookmark\" above",
                 ),
                 NavOverlayKind::History => tr(
                     locale,
@@ -420,21 +676,8 @@ pub(crate) fn render_nav_overlay(
                     let (primary, secondary, is_hotlist) = match kind {
                         NavOverlayKind::Hotlist => {
                             let item = hotlist_snap.get(ix)?;
-                            let display_label = match (item.label.as_str(), locale) {
-                                ("用户主目录 (Home)", Locale::ZhCn) => {
-                                    "用户主目录".to_string()
-                                }
-                                ("用户主目录 (Home)", Locale::EnUs) => "Home".to_string(),
-                                ("桌面 (Desktop)", Locale::ZhCn) => "桌面".to_string(),
-                                ("桌面 (Desktop)", Locale::EnUs) => "Desktop".to_string(),
-                                ("下载 (Downloads)", Locale::ZhCn) => "下载".to_string(),
-                                ("下载 (Downloads)", Locale::EnUs) => "Downloads".to_string(),
-                                ("文档 (Documents)", Locale::ZhCn) => "文档".to_string(),
-                                ("文档 (Documents)", Locale::EnUs) => "Documents".to_string(),
-                                _ => item.label.clone(),
-                            };
                             (
-                                display_label,
+                                localize_hotlist_label(item, locale),
                                 item.path.to_string_lossy().into_owned(),
                                 true,
                             )
@@ -457,8 +700,8 @@ pub(crate) fn render_nav_overlay(
                             .flex()
                             .items_center()
                             .justify_between()
-                            .h(px(42.0))
-                            .px_3()
+                            .h(px(38.0))
+                            .px_2p5()
                             .rounded(px(6.0))
                             .bg(if is_sel {
                                 theme.selection
@@ -525,7 +768,7 @@ pub(crate) fn render_nav_overlay(
         .track_scroll(&scroll);
 
         div()
-            .h(px(300.0))
+            .h(px(248.0))
             .w_full()
             .relative()
             .child(list)
@@ -533,129 +776,113 @@ pub(crate) fn render_nav_overlay(
             .into_any_element()
     };
 
-    div()
-        .id("nav-overlay-backdrop")
+    let card = v_flex()
+        .id("nav-overlay-card")
         .key_context("SlufyNavOverlay")
         .track_focus(&overlay.focus_handle)
-        .absolute()
-        .inset_0()
-        .bg(theme.overlay)
-        .flex()
-        .items_start()
-        .justify_center()
-        .pt(px(84.0))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
-                this.close_nav_overlay(window, cx);
-            }),
-        )
+        .w(px(440.0))
+        .max_w_full()
+        .p_2p5()
+        .gap_2()
+        .rounded(px(10.0))
+        .bg(theme.popover)
+        .border_1()
+        .border_color(theme.blue.alpha(0.55))
+        .shadow_lg()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            v_flex()
-                .id("nav-overlay-card")
-                .w(px(580.0))
-                .p_3()
-                .gap_2p5()
-                .rounded(px(12.0))
-                .bg(theme.popover)
-                .border_1()
+            h_flex()
+                .items_center()
+                .justify_between()
+                .pb_1p5()
+                .border_b_1()
                 .border_color(theme.border)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .items_center()
-                        .justify_between()
-                        .pb_2()
-                        .border_b_1()
-                        .border_color(theme.border)
+                        .gap_1p5()
+                        .min_w_0()
+                        .child(Icon::new(icon).xsmall().text_color(theme.blue))
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(icon).small().text_color(theme.blue))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(title),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .when(kind == NavOverlayKind::Hotlist, |el| {
-                                    el.child(
-                                        Button::new("hotlist-add-cur")
-                                            .tab_stop(false)
-                                            .xsmall()
-                                            .primary()
-                                            .icon(LucideIcon::Plus)
-                                            .label(tr(locale, "添加当前目录", "Add Current Dir"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.add_active_dir_to_hotlist(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("hotlist-import-ini")
-                                            .tab_stop(false)
-                                            .xsmall()
-                                            .secondary()
-                                            .label(tr(
-                                                locale,
-                                                "导入 wincmd.ini",
-                                                "Import wincmd.ini",
-                                            ))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.import_default_wincmd_ini(window, cx);
-                                            })),
-                                    )
-                                })
-                                .child(
-                                    Button::new("nav-overlay-close")
-                                        .tab_stop(false)
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(LucideIcon::X)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.close_nav_overlay(window, cx);
-                                        })),
-                                ),
+                            div()
+                                .text_xs()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .truncate()
+                                .child(title),
                         ),
                 )
-                .child(list_body)
                 .child(
                     h_flex()
                         .items_center()
-                        .justify_between()
-                        .pt_1p5()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(match locale {
-                            Locale::ZhCn => format!("共 {count} 条目录记录"),
-                            Locale::EnUs => format!("{count} folder entry(ies)"),
+                        .gap_1()
+                        .when(kind == NavOverlayKind::Hotlist, |el| {
+                            el.child(
+                                Button::new("hotlist-add-cur")
+                                    .tab_stop(false)
+                                    .xsmall()
+                                    .primary()
+                                    .icon(LucideIcon::Plus)
+                                    .label(tr(locale, "收藏当前", "Bookmark"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_active_dir_to_hotlist(cx);
+                                    })),
+                            )
                         })
-                        .child(div().font_family(mono_font).child(match locale {
-                            Locale::ZhCn => format!(
-                                "↑/↓ 选择 · {} 跳转 · {} 关闭",
-                                ShortcutPlatform::current().enter_key(),
-                                ShortcutPlatform::current().esc_key()
-                            ),
-                            Locale::EnUs => format!(
-                                "↑/↓ Select · {} Open · {} Close",
-                                ShortcutPlatform::current().enter_key(),
-                                ShortcutPlatform::current().esc_key()
-                            ),
-                        })),
+                        .child(
+                            Button::new("nav-overlay-close")
+                                .tab_stop(false)
+                                .xsmall()
+                                .ghost()
+                                .icon(LucideIcon::X)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.close_nav_overlay(window, cx);
+                                })),
+                        ),
                 ),
         )
-        .into_any_element()
+        .child(list_body)
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .pt_1()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(match locale {
+                    Locale::ZhCn => format!("共 {count} 项"),
+                    Locale::EnUs => format!("{count} item(s)"),
+                })
+                .child(div().font_family(mono_font).child(match locale {
+                    Locale::ZhCn => format!(
+                        "↑/↓ 选择 · {} 跳转 · {} 关闭",
+                        ShortcutPlatform::current().enter_key(),
+                        ShortcutPlatform::current().esc_key()
+                    ),
+                    Locale::EnUs => format!(
+                        "↑/↓ Select · {} Open · {} Close",
+                        ShortcutPlatform::current().enter_key(),
+                        ShortcutPlatform::current().esc_key()
+                    ),
+                })),
+        );
+
+    render_anchored_pane_layer(
+        "nav-overlay-backdrop",
+        ws.is_unified_sidebar_open(),
+        ws.is_vertical_split(),
+        ws.active_side_value(),
+        top_px,
+        card.into_any_element(),
+        cx.listener(|this, _, window, cx| {
+            this.close_nav_overlay(window, cx);
+        }),
+    )
 }
 
-/// Renders the compact bottom shell command bar with macro expansion support.
+/// Renders the compact on-demand bottom shell command bar (`Ctrl+\``) with macro expansion.
 pub(crate) fn render_command_bar(
     active_dir: &std::path::Path,
     cmdline_input: &gpui_kit::Entity<InputState>,
@@ -675,6 +902,7 @@ pub(crate) fn render_command_bar(
     );
 
     h_flex()
+        .id("slufy-command-bar")
         .h(px(32.0))
         .px_3()
         .gap_2()
@@ -734,6 +962,16 @@ pub(crate) fn render_command_bar(
                 .label(run_label)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.run_cmdline_input(window, cx);
+                })),
+        )
+        .child(
+            Button::new("cmdline-close-btn")
+                .tab_stop(false)
+                .xsmall()
+                .ghost()
+                .icon(LucideIcon::X)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.close_transient_cmdline(window, cx);
                 })),
         )
         .into_any_element()

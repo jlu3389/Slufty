@@ -13,5 +13,7 @@ rustls.workspace = true
 rustls-native-certs.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
+slufy-core = { path = "../slufy-core" }
+slufy-platform = { path = "../slufy-platform" }
 slufy-vfs = { path = "../slufy-vfs" }
 zeroize.workspace = true

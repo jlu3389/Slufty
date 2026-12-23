@@ -1,5 +1,9 @@
-use gpui_kit::{App, KeyBinding, component::menu::ShowContextMenu};
-use slufy_core::ShortcutPlatform;
+use std::collections::BTreeMap;
+
+use gpui_kit::{App, KeyBinding, Keystroke, component::menu::ShowContextMenu};
+use slufy_core::{
+    CommandId, ShortcutPlatform, commands::builtin_commands, normalize_gpui_keystroke_for_bind,
+};
 #[cfg(target_os = "macos")]
 use slufy_i18n::{Locale, tr};
 
@@ -31,6 +35,9 @@ gpui_kit::actions!(
         OpenChecksums,
         OpenDuplicates,
         OpenAttrsComment,
+        ToggleUnifiedSidebar,
+        ToggleFnKeyBar,
+        CycleRowDensity,
         ToggleDirTree,
         ToggleThumbnailMode,
         OpenSettings,
@@ -283,7 +290,7 @@ fn macos_key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// Windows & Linux keymap preserving classic Total Commander conventions.
+/// Windows & Linux keymap preserving classic dual-pane file manager conventions.
 fn windows_linux_key_bindings() -> Vec<KeyBinding> {
     vec![
         // Tier 1: Global window-wide shortcuts (`None` context) so they remain
@@ -493,6 +500,149 @@ pub fn init_ui(cx: &mut App) {
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(all_key_bindings());
+}
+
+fn intern_chord_str(s: &str) -> &'static str {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        std::sync::OnceLock::new();
+    let pool = POOL.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&existing) = guard.get(s) {
+        return existing;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    guard.insert(leaked);
+    leaked
+}
+
+fn push_custom_binding_for_cmd(out: &mut Vec<KeyBinding>, id: CommandId, chord: &'static str) {
+    macro_rules! bind_both {
+        ($action:expr) => {{
+            out.push(KeyBinding::new(chord, $action, Some(FN_KEY_CTX)));
+            out.push(KeyBinding::new(chord, $action, Some(FILE_LIST_CTX)));
+        }};
+    }
+
+    match id {
+        CommandId::COMMAND_BROWSER => bind_both!(ToggleCommandPalette),
+        CommandId::SRC_QUICK_VIEW => bind_both!(ToggleQuickView),
+        CommandId::LIST_VIEWER => bind_both!(OpenLister),
+        CommandId::EDIT_FILE => bind_both!(EditFile),
+        CommandId::EDIT_NEW_FILE => bind_both!(OpenNewFile),
+        CommandId::COPY_FILES => bind_both!(CopyFiles),
+        CommandId::MOVE_FILES => bind_both!(MoveFiles),
+        CommandId::DELETE_FILES => bind_both!(DeleteFiles),
+        CommandId::DELETE_PERMANENT => bind_both!(DeleteFilesPermanent),
+        CommandId::PACK_FILES => bind_both!(PackFiles),
+        CommandId::UNPACK_FILES => bind_both!(UnpackFiles),
+        CommandId::TEST_ARCHIVE => bind_both!(TestArchive),
+        CommandId::SEARCH_FOR => bind_both!(OpenSearch),
+        CommandId::DIR_BRANCH => bind_both!(ToggleBranchView),
+        CommandId::MULTI_RENAME_FILES => bind_both!(OpenMultiRename),
+        CommandId::COMPARE_FILES_BY_CONTENT => bind_both!(CompareFiles),
+        CommandId::FILE_SYNC => bind_both!(OpenSyncDirs),
+        CommandId::CRC_CREATE | CommandId::CRC_VERIFY => bind_both!(OpenChecksums),
+        CommandId::FIND_DUPLICATES => bind_both!(OpenDuplicates),
+        CommandId::SET_ATTRIB | CommandId::EDIT_COMMENT => bind_both!(OpenAttrsComment),
+        CommandId::SEPARATE_TREE => bind_both!(ToggleDirTree),
+        CommandId::SRC_THUMBS => bind_both!(ToggleThumbnailMode),
+        CommandId::CONFIG_SETTINGS => bind_both!(OpenSettings),
+        CommandId::EXPORT_FILE_LIST => bind_both!(ExportFileList),
+        CommandId::FTP_CONNECT => bind_both!(OpenFtpManager),
+        CommandId::TRANSFER_QUEUE => bind_both!(OpenTransferQueue),
+        CommandId::PLUGIN_MANAGER => bind_both!(OpenPluginManager),
+        CommandId::HELP_INDEX => bind_both!(OpenHelpModal),
+        CommandId::SPLIT_FILE => bind_both!(OpenUtilitiesModal),
+        CommandId::SWITCH_LANGUAGE => bind_both!(SwitchLanguage),
+        CommandId::COPY_TO_CLIPBOARD => bind_both!(ClipboardCopyFiles),
+        CommandId::CUT_TO_CLIPBOARD => bind_both!(ClipboardCutFiles),
+        CommandId::PASTE_FROM_CLIPBOARD => bind_both!(ClipboardPasteFiles),
+        CommandId::COUNT_DIR_CONTENT => bind_both!(CountAllDirSizes),
+        CommandId::DIRECTORY_HOTLIST => bind_both!(OpenHotlist),
+        CommandId::DIRECTORY_HISTORY => bind_both!(OpenHistory),
+        CommandId::VERTICAL_PANELS => bind_both!(ToggleVerticalSplit),
+        CommandId::TOGGLE_TAB_LOCK => bind_both!(ToggleTabLock),
+        CommandId::OPEN_TAB_BACKGROUND => bind_both!(OpenTabBackground),
+        CommandId::CLOSE_DUPLICATE_TABS => bind_both!(CloseDuplicateTabs),
+        CommandId::FOCUS_CMDLINE => bind_both!(FocusCmdLine),
+        CommandId::INSERT_FILENAME_CMDLINE => bind_both!(InsertFilenameCmdLine),
+        CommandId::INSERT_FULLPATH_CMDLINE => bind_both!(InsertFullPathCmdLine),
+        CommandId::EXCHANGE_PANELS => bind_both!(SwapPanels),
+        CommandId::MATCH_SRC => bind_both!(MatchTargetToSource),
+        CommandId::REREAD_SOURCE => bind_both!(ReloadSource),
+        CommandId::EDIT_PATH => bind_both!(FocusPathBar),
+        CommandId::QUICK_FILTER => bind_both!(FocusQuickFilter),
+        CommandId::SWITCH_HID_SYS => bind_both!(ToggleHidden),
+        CommandId::SWITCH_DARK_MODE => bind_both!(ToggleTheme),
+        CommandId::TOGGLE_BENCH_100K => bind_both!(ToggleBench100k),
+        CommandId::OPEN_NEW_TAB => bind_both!(NewTab),
+        CommandId::OPEN_DIR_IN_NEW_TAB => bind_both!(OpenDirInNewTab),
+        CommandId::CLOSE_CURRENT_TAB => bind_both!(CloseTab),
+        CommandId::SWITCH_NEXT_TAB => bind_both!(NextTab),
+        CommandId::SWITCH_PREV_TAB => bind_both!(PrevTab),
+        CommandId::GO_TO_PREV_DIR => bind_both!(HistoryBack),
+        CommandId::GO_TO_NEXT_DIR => bind_both!(HistoryForward),
+        CommandId::GO_TO_PARENT => bind_both!(GoParent),
+        CommandId::GO_TO_ROOT => bind_both!(GoRoot),
+        CommandId::RETURN_ACTION => bind_both!(ActivateEntry),
+        CommandId::SELECT_ALL => bind_both!(SelectAllVisible),
+        CommandId::CLEAR_ALL => bind_both!(ClearAllMarks),
+        CommandId::EXCHANGE_SELECTION => bind_both!(InvertMarks),
+        CommandId::SELECT_CURRENT_EXT => bind_both!(MarkSameExtension),
+        CommandId::RENAME_SINGLE_FILE => bind_both!(StartInlineRename),
+        CommandId::MKDIR => bind_both!(OpenNewFolder),
+        CommandId::COPY_FULL_NAMES_TO_CLIP => bind_both!(CopyFullPaths),
+        CommandId::COPY_NAMES_TO_CLIP => bind_both!(CopyNamesOnly),
+        CommandId::REVEAL_IN_SHELL => bind_both!(RevealInExplorer),
+        CommandId::EXECUTE_DOS => bind_both!(OpenTerminalHere),
+        CommandId::SRC_BY_NAME => bind_both!(SortByName),
+        CommandId::SRC_BY_EXT => bind_both!(SortByExt),
+        CommandId::SRC_BY_DATETIME => bind_both!(SortByModified),
+        CommandId::SRC_BY_SIZE => bind_both!(SortBySize),
+        CommandId::CONTEXT_MENU => bind_both!(ShowContextMenu),
+        _ => {}
+    }
+}
+
+/// Builds validated GPUI `KeyBinding`s for user-configured custom shortcuts in both
+/// `"SlufyWorkspace"` (`FN_KEY_CTX`) and `"SlufyFileList"` (`FILE_LIST_CTX`) contexts.
+/// Invalid or empty chords are safely ignored without panicking.
+pub fn custom_key_bindings_for(custom: &BTreeMap<String, String>) -> Vec<KeyBinding> {
+    let mut bindings = Vec::new();
+    if custom.is_empty() {
+        return bindings;
+    }
+    for (code, raw_chord) in custom {
+        let normalized = normalize_gpui_keystroke_for_bind(raw_chord);
+        if normalized.is_empty() || normalized.len() > 64 {
+            continue;
+        }
+        let static_chord = intern_chord_str(&normalized);
+        if Keystroke::parse(static_chord).is_err() {
+            continue;
+        }
+        if code.eq_ignore_ascii_case("cm_CommandBrowser") {
+            push_custom_binding_for_cmd(&mut bindings, CommandId::COMMAND_BROWSER, static_chord);
+            continue;
+        }
+        if let Some(cmd) = builtin_commands()
+            .iter()
+            .find(|c| c.code.eq_ignore_ascii_case(code))
+        {
+            push_custom_binding_for_cmd(&mut bindings, cmd.id, static_chord);
+        }
+    }
+    bindings
+}
+
+/// Registers user-configured custom shortcuts in `"SlufyWorkspace"` and `"SlufyFileList"` contexts.
+pub fn apply_custom_key_bindings(custom: &BTreeMap<String, String>, cx: &mut App) {
+    // Re-bind platform base bindings first so reset keys fall back cleanly, then layer custom chords.
+    cx.bind_keys(all_key_bindings());
+    let custom_bindings = custom_key_bindings_for(custom);
+    if !custom_bindings.is_empty() {
+        cx.bind_keys(custom_bindings);
+    }
 }
 
 #[cfg(test)]
@@ -1195,5 +1345,26 @@ mod tests {
                 Some("mock_host::PopupCancel")
             );
         }
+    }
+
+    #[test]
+    fn custom_key_bindings_override_workspace_and_filelist_and_ignore_invalid_chords() {
+        let mut keymap = build_test_keymap_for(ShortcutPlatform::WindowsLinux);
+        let mut custom = BTreeMap::new();
+        custom.insert("cm_Config".to_string(), "Ctrl+Shift+S".to_string());
+        custom.insert("cm_Copy".to_string(), "not_a_real_key_chord!!!".to_string());
+        custom.insert("cm_Edit".to_string(), String::new());
+        keymap.add_bindings(custom_key_bindings_for(&custom));
+
+        let list_ctx = ["Root", "SlufyWorkspace", "SlufyFileList"];
+        assert_eq!(
+            top_action_name(&keymap, "ctrl-shift-s", &list_ctx).as_deref(),
+            Some("slufy::OpenSettings")
+        );
+        let ws_ctx = ["Root", "SlufyWorkspace"];
+        assert_eq!(
+            top_action_name(&keymap, "ctrl-shift-s", &ws_ctx).as_deref(),
+            Some("slufy::OpenSettings")
+        );
     }
 }

@@ -3,6 +3,33 @@
 /dist/
 **/*.rs.bk
 
+# Clean-room research, docs & local screenshots
+/research/
+/analysis/
+/docs/
+/screenshots/
+
+# Signing certificates, private keys & environment secrets
+*.pem
+*.key
+*.pfx
+*.p12
+*.cer
+*.csr
+.env
+.env.*
+slufy-config.toml
+
+# AI agent & IDE local state
+.claude/
+.gemini/
+.orca/
+.cursor/
+.agents/
+.mcp.json
+CLAUDE.md
+AGENTS.md
+
 # OS & Editor
 .DS_Store
 Thumbs.db

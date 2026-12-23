@@ -729,8 +729,8 @@ pub(crate) fn render_utilities_modal(
                     .text_color(theme.muted_foreground)
                     .child(tr(
                         locale,
-                        "分卷输出格式兼容 Total Commander 标准（.001/.002/... + .crc 校验文件），合并时自动逐字节核对 CRC32。",
-                        "Split parts follow the Total Commander format (.001/.002/... + .crc manifest) with automatic CRC32 verification on combine.",
+                        "分卷输出采用标准多卷拆分格式（.001/.002/... + .crc 校验清单），合并时自动逐字节核对 CRC32。",
+                        "Split parts use the standard multi-volume format (.001/.002/... + .crc manifest) with automatic CRC32 verification on combine.",
                     )),
             )
             .into_any_element(),

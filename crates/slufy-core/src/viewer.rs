@@ -1,11 +1,16 @@
 use std::{
     fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
 use encoding_rs::{Encoding, GB18030, SHIFT_JIS, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
-use memmap2::Mmap;
+
+/// Default maximum bytes loaded into the safe heap buffer for `MappedViewer::open`.
+pub const MAX_SAFE_VIEWER_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard ceiling for `MappedViewer::open_with_limit` to prevent excessive memory allocation.
+pub const HARD_MAX_VIEWER_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ViewerMode {
@@ -60,14 +65,14 @@ impl TextEncodingChoice {
 
 enum Backing {
     Empty,
-    Mapped(Mmap),
+    Heap(Vec<u8>),
 }
 
 impl Backing {
     fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Empty => &[],
-            Self::Mapped(mmap) => mmap.as_ref(),
+            Self::Heap(buf) => buf.as_slice(),
         }
     }
 }
@@ -112,8 +117,9 @@ fn detect_encoding(bytes: &[u8]) -> (&'static Encoding, &'static str, bool) {
     (WINDOWS_1252, "Windows-1252", false)
 }
 
-/// Memory-mapped file viewer (`F3` Lister / `Ctrl+Q` Quick View) supporting multi-encoding text,
-/// `O(1)` Hex view, native image preview with dimensions, soft wrap, and in-viewer search.
+/// Safe bounded heap-backed file viewer (`F3` Lister / `Ctrl+Q` Quick View) supporting
+/// multi-encoding text, `O(1)` Hex view, native image preview with dimensions, soft wrap,
+/// and in-viewer search without `mmap` `SIGBUS` or external-mutation aliasing UB.
 pub struct MappedViewer {
     pub path: PathBuf,
     pub file_size: u64,
@@ -136,19 +142,31 @@ const MAX_LINE_DISPLAY_CHARS: usize = 512;
 
 impl MappedViewer {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_limit(path, MAX_SAFE_VIEWER_BYTES)
+    }
+
+    pub fn open_with_limit(path: &Path, max_bytes: u64) -> Result<Self> {
         let file =
             File::open(path).with_context(|| format!("无法打开预览文件: {}", path.display()))?;
         let meta = file
             .metadata()
             .with_context(|| format!("无法读取文件元数据: {}", path.display()))?;
         let file_size = meta.len();
+        let effective_limit = max_bytes.min(HARD_MAX_VIEWER_BYTES);
 
-        let backing = if file_size == 0 {
+        let backing = if file_size == 0 || effective_limit == 0 {
             Backing::Empty
         } else {
-            let mmap = unsafe { Mmap::map(&file) }
-                .with_context(|| format!("内存映射失败: {}", path.display()))?;
-            Backing::Mapped(mmap)
+            let initial_cap = file_size.min(effective_limit).min(65536) as usize;
+            let mut buf = Vec::with_capacity(initial_cap);
+            file.take(effective_limit)
+                .read_to_end(&mut buf)
+                .with_context(|| format!("读取预览文件失败: {}", path.display()))?;
+            if buf.is_empty() {
+                Backing::Empty
+            } else {
+                Backing::Heap(buf)
+            }
         };
 
         let bytes = backing.as_bytes();
@@ -169,7 +187,8 @@ impl MappedViewer {
         };
 
         let scan_len = bytes.len().min(TEXT_SCAN_LIMIT_BYTES);
-        let line_index_capped = bytes.len() > TEXT_SCAN_LIMIT_BYTES;
+        let line_index_capped =
+            bytes.len() > TEXT_SCAN_LIMIT_BYTES || file_size > (bytes.len() as u64);
         let line_starts = Self::build_line_starts(&bytes[..scan_len], detected_encoding);
 
         Ok(Self {
@@ -420,6 +439,19 @@ mod tests {
         let img_viewer = MappedViewer::open(&png_path).expect("open png");
         assert_eq!(img_viewer.mode, ViewerMode::Image);
         assert_eq!(img_viewer.image_dimensions, Some((16, 12)));
+
+        // Verify `open_with_limit` caps read bytes and external truncation causes zero UB/crashes.
+        let trunc_path = tmp.join("live_log.txt");
+        fs::write(&trunc_path, "first_line_12345\nsecond_line_67890\n").unwrap();
+        let bounded = MappedViewer::open_with_limit(&trunc_path, 16).expect("open with limit");
+        assert!(bounded.line_index_capped);
+        assert_eq!(bounded.extract_text_snippet(1024), "first_line_12345");
+
+        let snapshot = MappedViewer::open(&trunc_path).expect("open full snapshot");
+        // Truncate the underlying file on disk to 0 bytes while `snapshot` is alive:
+        fs::write(&trunc_path, b"").unwrap();
+        assert_eq!(snapshot.render_row(0), "first_line_12345");
+        assert_eq!(snapshot.render_row(1), "second_line_67890");
 
         let _ = fs::remove_dir_all(&tmp);
     }

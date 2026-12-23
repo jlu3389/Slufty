@@ -1,9 +1,11 @@
 use std::{
-    fs,
+    fs::{self, File},
+    io::{BufReader, Read},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 
 use crate::abi::{
     PluginKind, SLUFY_ABI_VERSION, SlufyPluginHeader, WdxFieldValue, WlxSharedFrameHeader,
@@ -180,8 +182,77 @@ impl PluginHost {
         }
     }
 
-    /// Probes a dynamic native library (`.dll` / `.so` / `.dylib`) exporting `slufy_plugin_header`.
+    /// Computes and verifies the SHA-256 digest of a dynamic plugin library on disk before loading.
+    pub fn verify_plugin_library_sha256(
+        lib_path: &Path,
+        expected_sha256_hex: &str,
+    ) -> Result<String> {
+        let expected = expected_sha256_hex.trim();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("动态插件缺少有效的预期 SHA-256 校验值（必须提供 64 位十六进制摘要）");
+        }
+        if !lib_path.is_absolute() {
+            bail!(
+                "动态插件库路径必须为绝对路径以防搜索路径劫持: {}",
+                lib_path.display()
+            );
+        }
+        let meta = fs::symlink_metadata(lib_path)
+            .with_context(|| format!("读取动态插件库元数据失败: {}", lib_path.display()))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!(
+                "拒绝加载非常规文件或符号链接形式的动态插件库: {}",
+                lib_path.display()
+            );
+        }
+
+        let file = File::open(lib_path)
+            .with_context(|| format!("打开动态插件库进行完整性校验失败: {}", lib_path.display()))?;
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .with_context(|| format!("读取动态插件库字节失败: {}", lib_path.display()))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual_hex = hex::encode(hasher.finalize());
+        let expected_lower = expected.to_ascii_lowercase();
+        let diff = actual_hex
+            .bytes()
+            .zip(expected_lower.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            bail!(
+                "动态插件库 SHA-256 完整性校验未通过（期望 {expected_lower}，实际 {actual_hex}）: {}",
+                lib_path.display()
+            );
+        }
+        Ok(actual_hex)
+    }
+
+    /// Rejects unverified dynamic plugin loading; callers must supply an expected SHA-256 digest
+    /// via [`Self::probe_dynamic_plugin_verified`].
     pub fn probe_dynamic_plugin(&mut self, lib_path: &Path) -> Result<PluginDescriptor> {
+        bail!(
+            "拒绝加载未提供 SHA-256 完整性校验值的动态插件库: {}（请使用 probe_dynamic_plugin_verified）",
+            lib_path.display()
+        )
+    }
+
+    /// Verifies `lib_path` against `expected_sha256_hex` BEFORE invoking `libloading::Library::new`,
+    /// then probes the exported `slufy_plugin_header`.
+    pub fn probe_dynamic_plugin_verified(
+        &mut self,
+        lib_path: &Path,
+        expected_sha256_hex: &str,
+    ) -> Result<PluginDescriptor> {
+        Self::verify_plugin_library_sha256(lib_path, expected_sha256_hex)?;
+
         type HeaderFn = unsafe extern "C" fn() -> SlufyPluginHeader;
         let desc = unsafe {
             let lib = libloading::Library::new(lib_path)
@@ -198,9 +269,7 @@ impl PluginHost {
                     header.kind_raw
                 );
             };
-            let (id, name, version, author) = header
-                .read_strings()
-                .ok_or_else(|| anyhow::anyhow!("插件头部包含空指针字段"))?;
+            let (id, name, version, author) = header.read_strings()?;
             PluginDescriptor {
                 id,
                 name,
@@ -322,6 +391,30 @@ mod tests {
 
         host.toggle_enabled("slufy.wdx.code_metrics");
         assert_eq!(host.query_wdx_field(&file, "lines"), WdxFieldValue::Empty);
+
+        // Unverified dynamic probing must unconditionally bail without loading.
+        let fake_lib = dir.join("untrusted_plugin.dll");
+        fs::write(&fake_lib, b"not-a-real-dll").unwrap();
+        assert!(host.probe_dynamic_plugin(&fake_lib).is_err());
+
+        // Malformed or mismatched SHA-256 must fail prior to `libloading::Library::new`.
+        assert!(host.probe_dynamic_plugin_verified(&fake_lib, "").is_err());
+        let wrong_hash = "0000000000000000000000000000000000000000000000000000000000000000";
+        let mismatch_err = host
+            .probe_dynamic_plugin_verified(&fake_lib, wrong_hash)
+            .unwrap_err()
+            .to_string();
+        assert!(mismatch_err.contains("SHA-256"));
+        assert!(
+            host.probe_dynamic_plugin_verified(Path::new("relative_plugin.dll"), wrong_hash)
+                .is_err()
+        );
+
+        let expected_digest = hex::encode(Sha256::digest(b"not-a-real-dll"));
+        assert_eq!(
+            PluginHost::verify_plugin_library_sha256(&fake_lib, &expected_digest).unwrap(),
+            expected_digest
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

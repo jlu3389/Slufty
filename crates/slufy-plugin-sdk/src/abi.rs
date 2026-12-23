@@ -1,11 +1,16 @@
 use std::ffi::CStr;
 use std::os::raw::c_char;
 
+use anyhow::{Result as AnyResult, bail};
+
 /// FourCC magic bytes identifying a Slufy native plugin (`"SLFY"`).
 pub const PLUGIN_MAGIC: [u8; 4] = *b"SLFY";
 
 /// Current stable C ABI version. Host rejects plugins with mismatched major ABI version.
 pub const SLUFY_ABI_VERSION: u32 = 1;
+
+/// Maximum byte length (including trailing NUL) scanned for any C ABI plugin metadata string.
+pub const MAX_PLUGIN_CSTR_BYTES: usize = 256;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +81,31 @@ pub struct SlufyPluginHeader {
     pub author: *const c_char,
 }
 
+unsafe fn read_bounded_cstr(field_name: &'static str, ptr: *const c_char) -> AnyResult<String> {
+    if ptr.is_null() {
+        bail!("插件头部字段 `{field_name}` 为空指针");
+    }
+    let bytes_ptr = ptr.cast::<u8>();
+    let mut nul_offset = None;
+    for idx in 0..MAX_PLUGIN_CSTR_BYTES {
+        // Scan byte-by-byte up to `MAX_PLUGIN_CSTR_BYTES` so we never read past the first NUL
+        // terminator (safe near page boundaries) while bounding non-terminated buffers.
+        if unsafe { *bytes_ptr.add(idx) } == 0 {
+            nul_offset = Some(idx);
+            break;
+        }
+    }
+    let Some(nul_idx) = nul_offset else {
+        bail!(
+            "插件头部字段 `{field_name}` 缺少 NUL 终止符或超出 {MAX_PLUGIN_CSTR_BYTES} 字节安全上限"
+        );
+    };
+    let raw_slice = unsafe { std::slice::from_raw_parts(bytes_ptr, nul_idx + 1) };
+    let cstr = CStr::from_bytes_until_nul(raw_slice)
+        .map_err(|_| anyhow::anyhow!("插件头部字段 `{field_name}` C 字符串终止校验失败"))?;
+    Ok(cstr.to_string_lossy().into_owned())
+}
+
 impl SlufyPluginHeader {
     pub fn validated_kind(&self) -> Option<PluginKind> {
         if self.magic == PLUGIN_MAGIC && self.abi_version == SLUFY_ABI_VERSION {
@@ -89,25 +119,22 @@ impl SlufyPluginHeader {
         self.validated_kind().is_some()
     }
 
-    /// Reads the C-string fields safely when the header originates from a loaded library.
+    /// Reads the C-string fields with a strict `MAX_PLUGIN_CSTR_BYTES` bound when the header
+    /// originates from a verified loaded library.
     ///
     /// # Safety
-    /// All non-null string pointers in `self` must point to valid NUL-terminated UTF-8 strings.
-    pub unsafe fn read_strings(&self) -> Option<(String, String, String, String)> {
-        if !self.is_valid()
-            || self.id.is_null()
-            || self.name.is_null()
-            || self.version.is_null()
-            || self.author.is_null()
-        {
-            return None;
+    /// All non-null string pointers in `self` must point to readable memory up to their first NUL
+    /// byte (or at least `MAX_PLUGIN_CSTR_BYTES` readable bytes if NUL-termination is missing).
+    pub unsafe fn read_strings(&self) -> AnyResult<(String, String, String, String)> {
+        if !self.is_valid() {
+            bail!("插件头部魔数、ABI 版本或插件类型无效");
         }
         unsafe {
-            let id = CStr::from_ptr(self.id).to_string_lossy().into_owned();
-            let name = CStr::from_ptr(self.name).to_string_lossy().into_owned();
-            let version = CStr::from_ptr(self.version).to_string_lossy().into_owned();
-            let author = CStr::from_ptr(self.author).to_string_lossy().into_owned();
-            Some((id, name, version, author))
+            let id = read_bounded_cstr("id", self.id)?;
+            let name = read_bounded_cstr("name", self.name)?;
+            let version = read_bounded_cstr("version", self.version)?;
+            let author = read_bounded_cstr("author", self.author)?;
+            Ok((id, name, version, author))
         }
     }
 }
@@ -210,5 +237,36 @@ mod tests {
         assert_eq!(frame.pixel_format(), Some(WlxPixelFormat::Rgba8Unorm));
         frame.pixel_format_raw = 0xDEAD;
         assert_eq!(frame.pixel_format(), None);
+    }
+
+    #[test]
+    fn bounded_read_strings_rejects_null_and_unterminated_buffers() {
+        let valid_header = SlufyPluginHeader {
+            magic: PLUGIN_MAGIC,
+            abi_version: SLUFY_ABI_VERSION,
+            kind_raw: PluginKind::WdxContent as u32,
+            id: c"slufy.demo.wdx".as_ptr(),
+            name: c"Demo WDX".as_ptr(),
+            version: c"1.0.0".as_ptr(),
+            author: c"Slufy".as_ptr(),
+        };
+        let (id, name, version, author) = unsafe { valid_header.read_strings() }.unwrap();
+        assert_eq!(id, "slufy.demo.wdx");
+        assert_eq!(name, "Demo WDX");
+        assert_eq!(version, "1.0.0");
+        assert_eq!(author, "Slufy");
+
+        let null_field = SlufyPluginHeader {
+            name: ptr::null(),
+            ..valid_header
+        };
+        assert!(unsafe { null_field.read_strings() }.is_err());
+
+        let unterminated = [b'X'; MAX_PLUGIN_CSTR_BYTES + 16];
+        let runaway_header = SlufyPluginHeader {
+            author: unterminated.as_ptr().cast::<c_char>(),
+            ..valid_header
+        };
+        assert!(unsafe { runaway_header.read_strings() }.is_err());
     }
 }

@@ -1,26 +1,30 @@
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    AnyElement, Context, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Styled as _,
     assets::IconName as LucideIcon,
     component::{
-        ActiveTheme as _, Sizable as _,
+        ActiveTheme as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         h_flex,
+        kbd::Kbd,
         menu::{DropdownMenu as _, PopupMenuItem},
     },
     div,
     prelude::FluentBuilder as _,
     px,
 };
-use slufy_core::CommandId;
+use slufy_core::{CommandId, ShortcutPlatform};
 use slufy_i18n::{strings_for, tr};
 
 use crate::{actions::*, workspace::SlufyWorkspace};
 
-/// Client-area Application Menu Bar + 1-Click Quick Action Toolbar.
+/// Layer 1 (Bottom half): Unified Header Bar (`h(px(38.0))`) rendered directly beneath
+/// `TitleBar` in the standard client region (`HTCLIENT`).
 ///
-/// Rendered directly beneath `TitleBar` in the standard client region (`HTCLIENT`),
-/// completely outside `WindowControlArea::Drag` (`HTCAPTION`), so every menu trigger
-/// and toolbar button responds reliably to left-clicks on Windows, macOS, and Linux.
+/// - **Left**: Compact application dropdown menus + Unified Left Sidebar toggle button.
+/// - **Center**: Prominent clickable Command & Search Hub pill (`Ctrl+K` / `⌘K`).
+/// - **Right**: Quiet icon-only contextual workspace toggles (no noisy labels, no permanent
+///   `中文/EN` toggle button).
 pub(crate) fn render_menu_toolbar(
     ws: &SlufyWorkspace,
     cx: &mut Context<SlufyWorkspace>,
@@ -29,11 +33,23 @@ pub(crate) fn render_menu_toolbar(
     let is_dark = theme.is_dark();
     let locale = ws.locale_value();
     let i18n = strings_for(locale);
+    let is_sidebar_open = ws.is_unified_sidebar_open();
     let is_vertical = ws.is_vertical_split();
-    let is_tree = ws.is_dir_tree_open();
     let is_thumbs = ws.is_thumbnail_mode();
     let is_quick_view = ws.is_quick_view_open();
+    let is_cmdline_open = ws.is_command_bar_visible();
+    let has_active_transfer = ws.has_active_transfer();
     let is_settings_open = ws.is_settings_modal_open();
+
+    let hub_shortcut = ws
+        .effective_shortcut_label(CommandId::COMMAND_BROWSER)
+        .unwrap_or_else(|| {
+            if ShortcutPlatform::current().is_macos() {
+                "⌘K".to_string()
+            } else {
+                "Ctrl+K".to_string()
+            }
+        });
 
     let ws_entity = cx.entity();
 
@@ -192,7 +208,7 @@ pub(crate) fn render_menu_toolbar(
                 )
         });
 
-    // 3. View menu
+    // 3. View menu (hides 100K benchmark unless `config.show_perf_metrics` is enabled!)
     let view_entity = ws_entity.clone();
     let view_menu = Button::new("menu-view")
         .tab_stop(false)
@@ -203,25 +219,34 @@ pub(crate) fn render_menu_toolbar(
             let state = view_entity.read(cx);
             let loc = state.locale_value();
             let focus = state.active_list_focus();
+            let sidebar = state.is_unified_sidebar_open();
             let vsplit = state.is_vertical_split();
             let tree = state.is_dir_tree_open();
             let thumbs = state.is_thumbnail_mode();
             let qv = state.is_quick_view_open();
             let branch = state.is_active_branch_view();
             let hidden = state.is_active_show_hidden();
+            let fn_bar = state.config_ref().show_fn_key_bar;
             let cmdbar = state.config_ref().show_command_bar;
+            let show_perf = state.config_ref().show_perf_metrics;
             let bench = state.is_active_bench_100k();
+
             menu.action_context(focus)
                 .min_w(px(236.0))
+                .menu_with_check(
+                    tr(loc, "显示左侧统一导航栏", "Unified Left Sidebar"),
+                    sidebar,
+                    Box::new(ToggleUnifiedSidebar),
+                )
+                .menu_with_check(
+                    tr(loc, "在侧边栏展开目录树", "Directory Tree in Sidebar"),
+                    tree,
+                    Box::new(ToggleDirTree),
+                )
                 .menu_with_check(
                     tr(loc, "上下分栏布局", "Vertical Split Layout"),
                     vsplit,
                     Box::new(ToggleVerticalSplit),
-                )
-                .menu_with_check(
-                    tr(loc, "左侧可停靠目录树", "Left Directory Tree"),
-                    tree,
-                    Box::new(ToggleDirTree),
                 )
                 .menu_with_check(
                     tr(loc, "缩略图卡片网格", "Thumbnail Grid View"),
@@ -244,7 +269,12 @@ pub(crate) fn render_menu_toolbar(
                     Box::new(ToggleHidden),
                 )
                 .menu_with_check(
-                    tr(loc, "显示底部命令行栏", "Show Command Line Bar"),
+                    tr(loc, "显示底部功能键提示条", "Show Function Key Bar"),
+                    fn_bar,
+                    Box::new(ToggleFnKeyBar),
+                )
+                .menu_with_check(
+                    tr(loc, "常驻显示底部命令行栏", "Pin Command Line Bar"),
                     cmdbar,
                     Box::new(ToggleCommandBar),
                 )
@@ -264,11 +294,13 @@ pub(crate) fn render_menu_toolbar(
                     LucideIcon::RefreshCw,
                     Box::new(ReloadSource),
                 )
-                .menu_with_check(
-                    tr(loc, "100K 虚拟列表性能压测", "100K Virtual List Benchmark"),
-                    bench,
-                    Box::new(ToggleBench100k),
-                )
+                .when(show_perf, |m| {
+                    m.menu_with_check(
+                        tr(loc, "100K 虚拟列表性能压测", "100K Virtual List Benchmark"),
+                        bench,
+                        Box::new(ToggleBench100k),
+                    )
+                })
                 .separator()
                 .menu_with_icon(
                     tr(loc, "切换深色 / 浅色主题", "Toggle Dark / Light Theme"),
@@ -278,11 +310,6 @@ pub(crate) fn render_menu_toolbar(
                         LucideIcon::Moon
                     },
                     Box::new(ToggleTheme),
-                )
-                .menu_with_icon(
-                    tr(loc, "切换界面语言 (中文/EN)", "Switch Language (中文/EN)"),
-                    LucideIcon::Globe,
-                    Box::new(SwitchLanguage),
                 )
         });
 
@@ -362,7 +389,7 @@ pub(crate) fn render_menu_toolbar(
                 )
                 .separator()
                 .menu_with_icon(
-                    tr(loc, "图形化设置中心", "Settings Center"),
+                    tr(loc, "设置中心", "Settings Center"),
                     LucideIcon::Settings,
                     Box::new(OpenSettings),
                 )
@@ -451,12 +478,55 @@ pub(crate) fn render_menu_toolbar(
             .bg(theme.border)
     };
 
+    // Center: Prominent Command & Search Hub Pill (`max_w(px(380.0))`)
+    let command_hub = h_flex()
+        .id("tb-command-hub")
+        .flex_1()
+        .min_w(px(180.0))
+        .max_w(px(380.0))
+        .h(px(28.0))
+        .px_2p5()
+        .gap_2()
+        .items_center()
+        .rounded(px(7.0))
+        .bg(theme.background)
+        .border_1()
+        .border_color(theme.border)
+        .cursor_pointer()
+        .hover(|s| s.border_color(theme.blue))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.toggle_palette(window, cx);
+            }),
+        )
+        .child(
+            Icon::new(LucideIcon::Search)
+                .xsmall()
+                .text_color(theme.muted_foreground),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(tr(
+                    locale,
+                    "搜索文件、命令或直接切换设置...",
+                    "Search files, commands, or toggle settings...",
+                )),
+        )
+        .child(div().flex_none().child(Kbd::label(hub_shortcut).outline()));
+
     h_flex()
         .id("slufy-menu-toolbar")
         .flex_none()
         .w_full()
-        .h(px(34.0))
-        .px_2()
+        .h(px(38.0))
+        .px_2p5()
+        .gap_3()
         .items_center()
         .justify_between()
         .bg(theme.tab_bar)
@@ -472,13 +542,27 @@ pub(crate) fn render_menu_toolbar(
                 .child(view_menu)
                 .child(tools_menu)
                 .child(net_menu)
-                .child(help_menu),
+                .child(help_menu)
+                .child(divider())
+                .child(
+                    Button::new("tb-unified-sidebar")
+                        .tab_stop(false)
+                        .xsmall()
+                        .when(is_sidebar_open, |b| b.primary())
+                        .when(!is_sidebar_open, |b| b.ghost())
+                        .icon(LucideIcon::PanelLeft)
+                        .label(tr(locale, "侧边栏", "Sidebar"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_unified_sidebar(window, cx);
+                        })),
+                ),
         )
+        .child(command_hub)
         .child(
             h_flex()
                 .flex_none()
                 .items_center()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     Button::new("tb-split")
                         .tab_stop(false)
@@ -490,25 +574,8 @@ pub(crate) fn render_menu_toolbar(
                         } else {
                             LucideIcon::Columns2
                         })
-                        .label(if is_vertical {
-                            i18n.split_vertical
-                        } else {
-                            i18n.split_horizontal
-                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.execute_command(CommandId::VERTICAL_PANELS, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("tb-dir-tree")
-                        .tab_stop(false)
-                        .xsmall()
-                        .when(is_tree, |b| b.primary())
-                        .when(!is_tree, |b| b.ghost())
-                        .icon(LucideIcon::FolderTree)
-                        .label(i18n.dir_tree)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::SEPARATE_TREE, window, cx);
                         })),
                 )
                 .child(
@@ -518,20 +585,8 @@ pub(crate) fn render_menu_toolbar(
                         .when(is_thumbs, |b| b.primary())
                         .when(!is_thumbs, |b| b.ghost())
                         .icon(LucideIcon::LayoutGrid)
-                        .label(i18n.thumbnails)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.execute_command(CommandId::SRC_THUMBS, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("tb-search")
-                        .tab_stop(false)
-                        .xsmall()
-                        .ghost()
-                        .icon(LucideIcon::Search)
-                        .label(i18n.search)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::SEARCH_FOR, window, cx);
                         })),
                 )
                 .child(
@@ -541,46 +596,33 @@ pub(crate) fn render_menu_toolbar(
                         .when(is_quick_view, |b| b.primary())
                         .when(!is_quick_view, |b| b.ghost())
                         .icon(LucideIcon::Eye)
-                        .label(i18n.quick_view)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.execute_command(CommandId::SRC_QUICK_VIEW, window, cx);
                         })),
                 )
                 .child(
-                    Button::new("tb-cmd-palette")
+                    Button::new("tb-terminal-bar")
                         .tab_stop(false)
                         .xsmall()
-                        .ghost()
+                        .when(is_cmdline_open, |b| b.primary())
+                        .when(!is_cmdline_open, |b| b.ghost())
                         .icon(LucideIcon::Terminal)
-                        .label(i18n.commands)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_palette(window, cx);
+                            this.toggle_transient_cmdline(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("tb-transfer-queue")
+                        .tab_stop(false)
+                        .xsmall()
+                        .when(has_active_transfer, |b| b.primary())
+                        .when(!has_active_transfer, |b| b.ghost())
+                        .icon(LucideIcon::ArrowRightLeft)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.on_toolbar_transfer_click(window, cx);
                         })),
                 )
                 .child(divider())
-                .child(
-                    Button::new("tb-settings")
-                        .tab_stop(false)
-                        .xsmall()
-                        .when(is_settings_open, |b| b.primary())
-                        .when(!is_settings_open, |b| b.outline())
-                        .icon(LucideIcon::Settings)
-                        .label(i18n.settings)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::CONFIG_SETTINGS, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("tb-lang-toggle")
-                        .tab_stop(false)
-                        .xsmall()
-                        .ghost()
-                        .icon(LucideIcon::Globe)
-                        .label(locale.short_label())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::SWITCH_LANGUAGE, window, cx);
-                        })),
-                )
                 .child(
                     Button::new("tb-theme-toggle")
                         .tab_stop(false)
@@ -593,6 +635,17 @@ pub(crate) fn render_menu_toolbar(
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.execute_command(CommandId::SWITCH_DARK_MODE, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("tb-settings")
+                        .tab_stop(false)
+                        .xsmall()
+                        .when(is_settings_open, |b| b.primary())
+                        .when(!is_settings_open, |b| b.ghost())
+                        .icon(LucideIcon::Settings)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.execute_command(CommandId::CONFIG_SETTINGS, window, cx);
                         })),
                 ),
         )

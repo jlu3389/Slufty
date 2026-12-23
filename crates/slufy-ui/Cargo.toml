@@ -8,6 +8,7 @@ license-file.workspace = true
 workspace = true
 
 [dependencies]
+blake3.workspace = true
 gpui-kit.workspace = true
 image.workspace = true
 jiff.workspace = true
@@ -23,3 +24,4 @@ slufy-plugin-sdk = { path = "../slufy-plugin-sdk" }
 slufy-search = { path = "../slufy-search" }
 slufy-tools = { path = "../slufy-tools" }
 slufy-vfs = { path = "../slufy-vfs" }
+zeroize.workspace = true

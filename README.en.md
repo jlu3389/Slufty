@@ -148,4 +148,4 @@ cargo test --workspace
 
 This project is licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (SPDX: `LicenseRef-MITNC-1.0`, source-available license; see [the-shop/mitnc](https://github.com/the-shop/mitnc)), which grants no rights to Anthropic, PBC, its affiliates, or its automated systems. For third-party dependencies and their license disclosures, see [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
-> Trademark notice: Slufy is an independent project. Third-party format and tool names referenced in this document (such as `wincmd.ini` and `wcmd_*.lng`) are mentioned solely to describe compatibility and remain the property of their respective owners.
+> Trademark notice: Slufy is an independent project. Third-party software, format, and tool names referenced in this document (such as Total Commander, `wincmd.ini`, and `wcmd_*.lng`) are mentioned solely to describe compatibility and migration support, and remain the trademarks and property of their respective owners.

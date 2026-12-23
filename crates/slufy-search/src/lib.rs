@@ -11,7 +11,9 @@ use std::{
 
 use encoding_rs::GB18030;
 use ignore::WalkBuilder;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
+
+const MAX_SEARCH_REGEX_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
@@ -55,8 +57,16 @@ pub struct SearchHit {
     pub matched_line: Option<(usize, String)>,
 }
 
+fn build_bounded_regex(pattern: &str, case_insensitive: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .size_limit(MAX_SEARCH_REGEX_BYTES)
+        .dfa_size_limit(MAX_SEARCH_REGEX_BYTES)
+        .build()
+}
+
 fn glob_to_regex(glob: &str) -> Result<Regex, regex::Error> {
-    let mut pat = String::from("(?i)^");
+    let mut pat = String::from("^");
     for ch in glob.chars() {
         match ch {
             '*' => pat.push_str(".*"),
@@ -65,20 +75,30 @@ fn glob_to_regex(glob: &str) -> Result<Regex, regex::Error> {
         }
     }
     pat.push('$');
-    Regex::new(&pat)
+    build_bounded_regex(&pat, true)
 }
 
-fn compile_name_matcher(pattern: &str, use_regex: bool) -> Option<Regex> {
+enum NameMatcher {
+    MatchAll,
+    Compiled(Regex),
+    Invalid,
+}
+
+fn compile_name_matcher(pattern: &str, use_regex: bool) -> NameMatcher {
     let trimmed = pattern.trim();
     if trimmed.is_empty() || trimmed == "*" || trimmed == "*.*" {
-        return None;
+        return NameMatcher::MatchAll;
     }
-    if use_regex {
-        Regex::new(&format!("(?i){trimmed}")).ok()
+    let res = if use_regex {
+        build_bounded_regex(trimmed, true)
     } else if trimmed.contains('*') || trimmed.contains('?') {
-        glob_to_regex(trimmed).ok()
+        glob_to_regex(trimmed)
     } else {
-        Regex::new(&format!("(?i){}", regex::escape(trimmed))).ok()
+        build_bounded_regex(&regex::escape(trimmed), true)
+    };
+    match res {
+        Ok(re) => NameMatcher::Compiled(re),
+        Err(_) => NameMatcher::Invalid,
     }
 }
 
@@ -90,8 +110,8 @@ fn search_file_content(
     regex: Option<&Regex>,
 ) -> Option<(usize, String)> {
     const MAX_SCAN: u64 = 8 * 1024 * 1024;
-    let meta = fs::metadata(path).ok()?;
-    if meta.len() == 0 || meta.len() > MAX_SCAN {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > MAX_SCAN {
         return None;
     }
     let mut f = File::open(path).ok()?;
@@ -126,24 +146,25 @@ fn search_file_content(
 
 /// Runs asynchronous-friendly file & content search.
 pub fn run_search(query: &SearchQuery, cancel: &Arc<AtomicBool>) -> Vec<SearchHit> {
-    let name_re = compile_name_matcher(&query.name_pattern, query.use_regex);
+    let name_re = match compile_name_matcher(&query.name_pattern, query.use_regex) {
+        NameMatcher::MatchAll => None,
+        NameMatcher::Compiled(re) => Some(re),
+        NameMatcher::Invalid => return Vec::new(),
+    };
     let content_needle = query
         .content_query
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let content_re = content_needle.and_then(|pat| {
-        if query.use_regex {
-            let prefix = if query.content_case_sensitive {
-                ""
-            } else {
-                "(?i)"
-            };
-            Regex::new(&format!("{prefix}{pat}")).ok()
-        } else {
-            None
+    let content_re = match content_needle {
+        Some(pat) if query.use_regex => {
+            match build_bounded_regex(pat, !query.content_case_sensitive) {
+                Ok(re) => Some(re),
+                Err(_) => return Vec::new(),
+            }
         }
-    });
+        _ => None,
+    };
 
     let mut builder = WalkBuilder::new(&query.root);
     builder
@@ -316,6 +337,13 @@ mod tests {
 
         let branch = collect_branch_view_files(&root, 100);
         assert_eq!(branch.len(), 2);
+
+        // Oversized user regexes (> 2 MiB compiled automaton) must be rejected cleanly.
+        let mut huge_q = SearchQuery::for_root(root.clone());
+        huge_q.use_regex = true;
+        huge_q.name_pattern = "a{200000}".to_string();
+        huge_q.respect_gitignore = false;
+        assert!(run_search(&huge_q, &cancel).is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

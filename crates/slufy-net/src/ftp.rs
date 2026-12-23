@@ -1,10 +1,19 @@
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
-    net::{IpAddr, SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     path::PathBuf,
     sync::Arc,
     time::Duration,
 };
+
+/// Maximum control-channel reply size (64 KiB) to prevent memory exhaustion on rogue banners.
+pub const MAX_FTP_CONTROL_RESPONSE_BYTES: usize = 64 * 1024;
+/// Maximum lines permitted in a single multi-line FTP control reply.
+pub const MAX_FTP_CONTROL_RESPONSE_LINES: usize = 512;
+/// Maximum directory listing byte payload accepted over a PASV `LIST` stream (16 MiB).
+pub const MAX_FTP_LIST_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum in-memory `retr_bytes` transfer cap (256 MiB) for non-streaming calls.
+pub const MAX_FTP_RETR_BYTES: u64 = 256 * 1024 * 1024;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
@@ -163,9 +172,38 @@ impl FtpClient {
         timeout: Duration,
     ) -> Result<Self> {
         validate_ftp_token("host", host)?;
-        let addr_str = format!("{host}:{port}");
-        let tcp = TcpStream::connect(&addr_str)
-            .with_context(|| format!("连接 FTP 服务器失败: {addr_str}"))?;
+        let timeout = if timeout.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            timeout
+        };
+        let addrs: Vec<SocketAddr> = (host, port)
+            .to_socket_addrs()
+            .with_context(|| format!("解析 FTP 服务器地址失败: {host}:{port}"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("未解析到可用的 FTP 服务器套接字地址: {host}:{port}");
+        }
+        let mut connected_tcp = None;
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => {
+                    connected_tcp = Some(stream);
+                    break;
+                }
+                Err(err) => last_err = Some(err),
+            }
+        }
+        let tcp = match connected_tcp {
+            Some(stream) => stream,
+            None => {
+                return Err(last_err
+                    .map(anyhow::Error::new)
+                    .unwrap_or_else(|| anyhow!("连接 FTP 服务器超时"))
+                    .context(format!("连接 FTP 服务器失败: {host}:{port}")));
+            }
+        };
         let peer_ip = tcp.peer_addr().context("读取 FTP 对端地址失败")?.ip();
         tcp.set_read_timeout(Some(timeout))?;
         tcp.set_write_timeout(Some(timeout))?;
@@ -291,11 +329,17 @@ impl FtpClient {
         if code != 150 && code != 125 {
             bail!("FTP LIST 失败 ({code}): {msg}");
         }
-        let mut raw = String::new();
-        data_stream.read_to_string(&mut raw)?;
+        let mut raw_bytes = Vec::new();
+        (&mut data_stream)
+            .take(MAX_FTP_LIST_BYTES + 1)
+            .read_to_end(&mut raw_bytes)?;
         drop(data_stream);
         let _ = self.read_response();
+        if (raw_bytes.len() as u64) > MAX_FTP_LIST_BYTES {
+            bail!("FTP LIST 目录响应超出 16 MiB 安全大小上限");
+        }
 
+        let raw = String::from_utf8_lossy(&raw_bytes);
         let entries = raw.lines().filter_map(parse_ftp_list_line).collect();
         Ok(entries)
     }
@@ -315,7 +359,31 @@ impl FtpClient {
             bail!("FTP RETR 失败 ({code}): {msg}");
         }
         let mut buf = Vec::new();
-        data_stream.read_to_end(&mut buf)?;
+        (&mut data_stream)
+            .take(MAX_FTP_RETR_BYTES + 1)
+            .read_to_end(&mut buf)?;
+        drop(data_stream);
+        let _ = self.read_response();
+        if (buf.len() as u64) > MAX_FTP_RETR_BYTES {
+            bail!("FTP RETR 单次内存读取超出安全上限");
+        }
+        Ok(buf)
+    }
+
+    /// Streams at most `max_bytes` from `remote_path` and immediately closes the data channel
+    /// so previewing large remote files never downloads the entire remote file into memory.
+    pub fn retr_bytes_bounded(&mut self, remote_path: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        validate_ftp_token("remote_path", remote_path)?;
+        let data_addr = self.enter_pasv()?;
+        let mut data_stream = self.open_data_stream(data_addr)?;
+        let (code, msg) = self.command(&format!("RETR {remote_path}"))?;
+        if code != 150 && code != 125 {
+            bail!("FTP RETR 失败 ({code}): {msg}");
+        }
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        (&mut data_stream)
+            .take(max_bytes as u64)
+            .read_to_end(&mut buf)?;
         drop(data_stream);
         let _ = self.read_response();
         Ok(buf)
@@ -331,12 +399,13 @@ impl FtpClient {
             bail!("进入被动模式 PASV 失败 ({code}): {msg}");
         }
         let parsed = parse_pasv_endpoint(&msg)?;
-        if parsed.port() == 0 {
-            bail!("PASV 返回了无效端口 0");
+        let port = parsed.port();
+        if port < 1024 {
+            bail!("拒绝连接特权 PASV 端口: {port}");
         }
         // Pin data-channel host to the control connection peer IP to prevent
         // malicious servers from redirecting PASV connections to arbitrary internal hosts.
-        Ok(SocketAddr::new(self.peer_ip, parsed.port()))
+        Ok(SocketAddr::new(self.peer_ip, port))
     }
 
     fn command(&mut self, cmd: &str) -> Result<(u16, String)> {
@@ -347,13 +416,31 @@ impl FtpClient {
         self.read_response()
     }
 
-    fn read_response(&mut self) -> Result<(u16, String)> {
-        let mut line = String::new();
-        let n = self.stream.read_line(&mut line)?;
+    fn read_bounded_control_line(&mut self, max_bytes: usize) -> Result<Option<String>> {
+        let mut raw = Vec::new();
+        let n = (&mut self.stream)
+            .take((max_bytes as u64) + 1)
+            .read_until(b'\n', &mut raw)?;
         if n == 0 {
-            return Err(anyhow!("FTP 控制连接意外断开"));
+            return Ok(None);
         }
-        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        if raw.len() > max_bytes {
+            bail!(
+                "FTP 控制通道响应超出安全大小上限 ({} 字节)",
+                MAX_FTP_CONTROL_RESPONSE_BYTES
+            );
+        }
+        Ok(Some(String::from_utf8_lossy(&raw).into_owned()))
+    }
+
+    fn read_response(&mut self) -> Result<(u16, String)> {
+        let mut remaining = MAX_FTP_CONTROL_RESPONSE_BYTES;
+        let Some(first_line) = self.read_bounded_control_line(remaining)? else {
+            return Err(anyhow!("FTP 控制连接意外断开"));
+        };
+        remaining = remaining.saturating_sub(first_line.len());
+
+        let trimmed = first_line.trim_end_matches(&['\r', '\n'][..]);
         let code: u16 = trimmed
             .get(0..3)
             .and_then(|s| s.parse().ok())
@@ -362,11 +449,20 @@ impl FtpClient {
         let mut full = trimmed.to_string();
         if is_multiline {
             let end_prefix = format!("{code} ");
+            let mut lines_read = 1usize;
             loop {
-                let mut next = String::new();
-                if self.stream.read_line(&mut next)? == 0 {
-                    break;
+                if lines_read >= MAX_FTP_CONTROL_RESPONSE_LINES || remaining == 0 {
+                    bail!(
+                        "FTP 多行控制响应超出安全上限（最多 {} 行 / {} 字节）",
+                        MAX_FTP_CONTROL_RESPONSE_LINES,
+                        MAX_FTP_CONTROL_RESPONSE_BYTES
+                    );
                 }
+                let Some(next) = self.read_bounded_control_line(remaining)? else {
+                    break;
+                };
+                lines_read += 1;
+                remaining = remaining.saturating_sub(next.len());
                 let t = next.trim_end_matches(&['\r', '\n'][..]);
                 full.push('\n');
                 full.push_str(t);
@@ -474,6 +570,19 @@ impl FtpVfs {
             timeout: Duration::from_secs(10),
         }
     }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.set_timeout(timeout);
+        self
+    }
+
+    pub fn set_timeout(&mut self, timeout: Duration) {
+        self.timeout = if timeout.is_zero() {
+            Duration::from_secs(10)
+        } else {
+            timeout
+        };
+    }
 }
 
 impl VirtualFileSystem for FtpVfs {
@@ -536,9 +645,8 @@ impl VirtualFileSystem for FtpVfs {
             self.timeout,
         )?;
         client.login(&self.profile.username, &self.password)?;
-        let mut bytes = client.retr_bytes(&remote_path, 0)?;
+        let bytes = client.retr_bytes_bounded(&remote_path, max_bytes)?;
         client.quit();
-        bytes.truncate(max_bytes);
         Ok(bytes)
     }
 }
@@ -709,5 +817,135 @@ mod tests {
         assert_eq!(entries[1].size, 512);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_privileged_pasv_port_below_1024_and_streams_bounded_preview_bytes() {
+        // 1. Privileged PASV port (< 1024, e.g. port 22 SSH) must be rejected immediately.
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+
+        let bad_pasv_server = thread::spawn(move || {
+            let (stream, _) = ctrl_listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = write!(writer, "220 Mock Ready\r\n");
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if cmd.starts_with("USER ") {
+                    let _ = write!(writer, "230 Logged in\r\n");
+                } else if cmd.starts_with("TYPE ") {
+                    let _ = write!(writer, "200 Binary\r\n");
+                } else if cmd.starts_with("CWD ") {
+                    let _ = write!(writer, "250 OK\r\n");
+                } else if cmd == "PASV" {
+                    // Port 22 = 0 * 256 + 22 (< 1024 privileged port!)
+                    let _ = write!(writer, "227 Entering Passive Mode (127,0,0,1,0,22)\r\n");
+                    break;
+                }
+            }
+        });
+
+        let profile = FtpProfile {
+            id: "priv-pasv".to_string(),
+            name: "Privileged PASV Test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: ctrl_port,
+            username: "tester".to_string(),
+            use_tls: false,
+            passive_mode: true,
+            initial_dir: "/pub".to_string(),
+        };
+        let vfs =
+            FtpVfs::new(profile.clone(), "pw".to_string()).with_timeout(Duration::from_secs(2));
+        let loc = VfsLocation::RemoteFtp {
+            host: "127.0.0.1".to_string(),
+            port: ctrl_port,
+            remote_dir: "/pub".to_string(),
+        };
+        let err = vfs.list_dir(&loc).unwrap_err();
+        assert!(
+            err.to_string().contains("特权 PASV 端口") && err.to_string().contains("22"),
+            "unexpected error: {err}"
+        );
+        bad_pasv_server.join().unwrap();
+
+        // 2. Bounded preview `read_bytes` stops reading at `max_bytes` even if server sends much more.
+        let ctrl_listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port2 = ctrl_listener2.local_addr().unwrap().port();
+
+        let retr_server = thread::spawn(move || {
+            let (stream, _) = ctrl_listener2.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = write!(writer, "220 Mock Ready\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let cmd = line.trim();
+                if cmd.starts_with("USER ") {
+                    let _ = write!(writer, "230 Logged in\r\n");
+                } else if cmd.starts_with("TYPE ") {
+                    let _ = write!(writer, "200 Binary\r\n");
+                } else if cmd == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    let _ = write!(
+                        writer,
+                        "227 Entering Passive Mode (127,0,0,1,{},{})\r\n",
+                        p >> 8,
+                        p & 0xff
+                    );
+                    data_listener = Some(dl);
+                } else if cmd.starts_with("RETR ") {
+                    let _ = write!(writer, "150 Opening data connection\r\n");
+                    if let Some(dl) = data_listener.take()
+                        && let Ok((mut ds, _)) = dl.accept()
+                    {
+                        let chunk = vec![b'X'; 64 * 1024];
+                        let _ = ds.write_all(&chunk);
+                    }
+                    let _ = write!(writer, "226 Transfer done\r\n");
+                } else if cmd == "QUIT" {
+                    let _ = write!(writer, "221 Bye\r\n");
+                    break;
+                }
+            }
+        });
+
+        let mut profile2 = profile;
+        profile2.port = ctrl_port2;
+        let vfs2 = FtpVfs::new(profile2, "pw".to_string()).with_timeout(Duration::from_secs(2));
+        let loc2 = VfsLocation::RemoteFtp {
+            host: "127.0.0.1".to_string(),
+            port: ctrl_port2,
+            remote_dir: "/pub".to_string(),
+        };
+        let preview = vfs2.read_bytes(&loc2, "huge.bin", 128).unwrap();
+        assert_eq!(preview.len(), 128);
+        assert!(preview.iter().all(|&b| b == b'X'));
+        retr_server.join().unwrap();
+
+        // 3. Oversized control banner (> 64 KiB) must be rejected without unbounded allocation.
+        let ctrl_listener3 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port3 = ctrl_listener3.local_addr().unwrap().port();
+        let flood_server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = ctrl_listener3.accept() {
+                let giant_banner = format!("220-{}\r\n", "B".repeat(70 * 1024));
+                let _ = stream.write_all(giant_banner.as_bytes());
+            }
+        });
+        let flood_err = FtpClient::connect("127.0.0.1", ctrl_port3, Duration::from_secs(2));
+        assert!(flood_err.is_err());
+        flood_server.join().unwrap();
     }
 }

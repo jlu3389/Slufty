@@ -134,6 +134,32 @@ impl TransferHandle {
     }
 }
 
+fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn remove_non_recursive_entry(path: &Path, meta: &fs::Metadata) -> std::io::Result<()> {
+    if is_symlink_or_reparse(meta) {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(_) => fs::remove_dir(path),
+        }
+    } else {
+        fs::remove_file(path)
+    }
+}
+
 /// Generates a non-colliding sibling path such as `notes (2).md` or `folder (2)`.
 pub fn unique_copy_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -142,7 +168,9 @@ pub fn unique_copy_path(path: &Path) -> PathBuf {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "copy".to_string());
 
-    let (stem, ext_dot) = if path.is_dir() {
+    let is_real_dir =
+        fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_symlink_or_reparse(&m));
+    let (stem, ext_dot) = if is_real_dir {
         (file_name, String::new())
     } else {
         match file_name.rsplit_once('.') {
@@ -335,13 +363,13 @@ impl TransferRunner {
                 continue;
             };
             self.total_items += 1;
-            if meta.is_dir() && !meta.file_type().is_symlink() {
+            if meta.is_dir() && !is_symlink_or_reparse(&meta) {
                 if let Ok(rd) = fs::read_dir(&path) {
                     for entry in rd.flatten() {
                         stack.push(entry.path());
                     }
                 }
-            } else {
+            } else if !is_symlink_or_reparse(&meta) {
                 self.total_bytes = self.total_bytes.saturating_add(meta.len());
             }
         }
@@ -357,7 +385,10 @@ impl TransferRunner {
             .with_context(|| format!("读取源路径失败: {}", src.display()))?;
 
         // Prevent copying/moving a directory into itself or any descendant directory.
-        if src_meta.is_dir() && is_same_or_descendant(src, dest_dir) {
+        if src_meta.is_dir()
+            && !is_symlink_or_reparse(&src_meta)
+            && is_same_or_descendant(src, dest_dir)
+        {
             bail!(
                 "不能将目录 `{}` {}到其自身或子目录中",
                 display_name(src),
@@ -388,10 +419,15 @@ impl TransferRunner {
         }
         let src_meta = fs::symlink_metadata(src)
             .with_context(|| format!("读取源路径失败: {}", src.display()))?;
+        if is_symlink_or_reparse(&src_meta) {
+            self.skipped_items += 1;
+            return Ok(false);
+        }
         let label = display_name(src);
+        let dst_meta = fs::symlink_metadata(dst).ok();
 
         // Fast path: destination does not exist -> atomic same-volume `fs::rename`.
-        if !dst.exists() && dst.symlink_metadata().is_err() {
+        if dst_meta.is_none() {
             self.emit_progress(&label, false);
             if fs::rename(src, dst).is_ok() {
                 let (items, bytes) = count_subtree_items_and_bytes(dst);
@@ -402,8 +438,12 @@ impl TransferRunner {
             }
         }
 
-        // Directory merge move when both source and destination are directories.
-        if src_meta.is_dir() && dst.is_dir() {
+        // Directory merge move ONLY when both source and destination are real directories (never follow dst symlinks).
+        if src_meta.is_dir()
+            && dst_meta
+                .as_ref()
+                .is_some_and(|m| m.is_dir() && !is_symlink_or_reparse(m))
+        {
             let mut all_children_moved = true;
             let entries: Vec<PathBuf> = fs::read_dir(src)
                 .with_context(|| format!("读取源目录失败: {}", src.display()))?
@@ -452,22 +492,31 @@ impl TransferRunner {
         }
         let src_meta = fs::symlink_metadata(src)
             .with_context(|| format!("读取源路径失败: {}", src.display()))?;
+        if is_symlink_or_reparse(&src_meta) {
+            self.skipped_items += 1;
+            return Ok(false);
+        }
 
-        if src_meta.is_dir() && !src_meta.file_type().is_symlink() {
-            if !dst.exists() {
-                fs::create_dir_all(dst)
-                    .with_context(|| format!("创建目标目录失败: {}", dst.display()))?;
-            } else if !dst.is_dir() {
-                match self.resolve_conflict(src, dst, &src_meta, true)? {
+        let dst_meta = fs::symlink_metadata(dst).ok();
+
+        if src_meta.is_dir() {
+            match dst_meta {
+                None => {
+                    fs::create_dir_all(dst)
+                        .with_context(|| format!("创建目标目录失败: {}", dst.display()))?;
+                }
+                Some(ref dm) if dm.is_dir() && !is_symlink_or_reparse(dm) => {}
+                Some(ref dm) => match self.resolve_conflict(src, dst, &src_meta, true)? {
                     ResolvedTarget::Proceed(target_path) => {
                         if target_path == dst {
-                            fs::remove_file(dst).with_context(|| {
-                                format!("覆盖同名文件为目录失败: {}", dst.display())
+                            remove_non_recursive_entry(dst, dm).with_context(|| {
+                                format!("覆盖同名文件或符号链接为目录失败: {}", dst.display())
                             })?;
                         }
                         fs::create_dir_all(&target_path).with_context(|| {
                             format!("创建目标目录失败: {}", target_path.display())
                         })?;
+                        self.done_items += 1;
                         return self.copy_dir_children(src, &target_path);
                     }
                     ResolvedTarget::Skip => {
@@ -478,13 +527,13 @@ impl TransferRunner {
                         self.cancel.store(true, Ordering::Relaxed);
                         return Ok(false);
                     }
-                }
+                },
             }
             self.done_items += 1;
             return self.copy_dir_children(src, dst);
         }
 
-        let target_path = if dst.exists() || dst.symlink_metadata().is_ok() {
+        let target_path = if dst_meta.is_some() {
             match self.resolve_conflict(src, dst, &src_meta, false)? {
                 ResolvedTarget::Proceed(p) => p,
                 ResolvedTarget::Skip => {
@@ -535,8 +584,13 @@ impl TransferRunner {
         let label = display_name(src);
         self.emit_progress(&label, false);
 
-        if dst.is_dir() {
-            bail!("目标路径是目录，无法用文件覆盖: {}", dst.display());
+        if let Ok(dst_meta) = fs::symlink_metadata(dst) {
+            if is_symlink_or_reparse(&dst_meta) {
+                remove_non_recursive_entry(dst, &dst_meta)
+                    .with_context(|| format!("覆盖前解除目标符号链接失败: {}", dst.display()))?;
+            } else if dst_meta.is_dir() {
+                bail!("目标路径是目录，无法用文件覆盖: {}", dst.display());
+            }
         }
 
         let mut reader =
@@ -580,7 +634,7 @@ impl TransferRunner {
         let label = display_name(path);
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("读取待删除目标失败: {}", path.display()))?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !is_symlink_or_reparse(&meta) {
             let children: Vec<PathBuf> = fs::read_dir(path)
                 .with_context(|| format!("遍历待删除目录失败: {}", path.display()))?
                 .flatten()
@@ -599,9 +653,12 @@ impl TransferRunner {
                 self.emit_progress(&label, false);
             }
         } else {
-            fs::remove_file(path).with_context(|| format!("删除文件失败: {}", path.display()))?;
+            remove_non_recursive_entry(path, &meta)
+                .with_context(|| format!("删除文件或链接失败: {}", path.display()))?;
             self.done_items += 1;
-            self.done_bytes = self.done_bytes.saturating_add(meta.len());
+            if !is_symlink_or_reparse(&meta) {
+                self.done_bytes = self.done_bytes.saturating_add(meta.len());
+            }
             self.emit_progress(&label, false);
         }
         Ok(())
@@ -696,6 +753,11 @@ fn paths_refer_to_same_entry(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
+    if fs::symlink_metadata(a).is_ok_and(|m| is_symlink_or_reparse(&m))
+        || fs::symlink_metadata(b).is_ok_and(|m| is_symlink_or_reparse(&m))
+    {
+        return false;
+    }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => false,
@@ -711,13 +773,13 @@ fn count_subtree_items_and_bytes(root: &Path) -> (usize, u64) {
             continue;
         };
         items += 1;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !is_symlink_or_reparse(&meta) {
             if let Ok(rd) = fs::read_dir(&p) {
                 for entry in rd.flatten() {
                     stack.push(entry.path());
                 }
             }
-        } else {
+        } else if !is_symlink_or_reparse(&meta) {
             bytes = bytes.saturating_add(meta.len());
         }
     }
@@ -917,6 +979,121 @@ mod tests {
         if dst_file.exists() {
             assert_eq!(fs::metadata(&dst_file).unwrap().len(), 512 * 1024);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn create_test_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            let sys_root = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            let cmd_exe = sys_root.join("System32").join("cmd.exe");
+            std::process::Command::new(cmd_exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+    }
+
+    #[test]
+    fn symlink_and_junction_guards_skip_source_unlink_dest_and_delete_safely() {
+        let root = temp_workspace("symlinks");
+        let outside = root.join("outside_secret");
+        let src_dir = root.join("src");
+        let dst_dir = root.join("dst");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&dst_dir).unwrap();
+
+        let victim_file = outside.join("victim.txt");
+        fs::write(&victim_file, b"DO_NOT_TOUCH").unwrap();
+        fs::write(src_dir.join("safe.txt"), b"SAFE_PAYLOAD").unwrap();
+
+        let src_link = src_dir.join("escape_link");
+        assert!(create_test_dir_link(&src_link, &outside));
+
+        // 1. Copying a tree with a symlink/junction must skip the link without exfiltrating `outside`.
+        let copy_sum = drain_with_policy(
+            spawn_copy(vec![src_dir.clone()], dst_dir.clone()),
+            |_| unreachable!(),
+        );
+        assert!(copy_sum.errors.is_empty());
+        assert!(copy_sum.skipped_items >= 1);
+        assert!(dst_dir.join("src/safe.txt").is_file());
+        assert!(fs::symlink_metadata(dst_dir.join("src/escape_link")).is_err());
+
+        // 2. Overwriting a destination directory symlink/junction with a real directory must unlink
+        // the symlink rather than merging into `outside`.
+        let dst_trap = dst_dir.join("trap_folder");
+        assert!(create_test_dir_link(&dst_trap, &outside));
+        let clean_src = root.join("trap_folder");
+        fs::create_dir_all(&clean_src).unwrap();
+        fs::write(clean_src.join("fresh.txt"), b"NEW").unwrap();
+
+        let overwrite_sum = drain_with_policy(spawn_copy(vec![clean_src], dst_dir.clone()), |_| {
+            ConflictReply {
+                choice: ConflictChoice::Overwrite,
+                apply_to_all: false,
+            }
+        });
+        assert!(overwrite_sum.errors.is_empty());
+        assert!(!outside.join("fresh.txt").exists());
+        assert_eq!(fs::read(&victim_file).unwrap(), b"DO_NOT_TOUCH");
+        let trap_meta = fs::symlink_metadata(&dst_trap).unwrap();
+        assert!(trap_meta.is_dir() && !is_symlink_or_reparse(&trap_meta));
+        assert_eq!(fs::read(dst_trap.join("fresh.txt")).unwrap(), b"NEW");
+
+        // 3. If a file symlink can be created, overwriting it with a file must unlink the symlink
+        // rather than overwriting `victim.txt`.
+        #[cfg(unix)]
+        let file_link_ok =
+            std::os::unix::fs::symlink(&victim_file, dst_dir.join("safe.txt")).is_ok();
+        #[cfg(windows)]
+        let file_link_ok = {
+            let _ = fs::remove_file(dst_dir.join("safe.txt"));
+            std::os::windows::fs::symlink_file(&victim_file, dst_dir.join("safe.txt")).is_ok()
+        };
+        if file_link_ok {
+            let f_sum = drain_with_policy(
+                spawn_copy(vec![src_dir.join("safe.txt")], dst_dir.clone()),
+                |_| ConflictReply {
+                    choice: ConflictChoice::Overwrite,
+                    apply_to_all: false,
+                },
+            );
+            assert!(f_sum.errors.is_empty());
+            assert_eq!(fs::read(&victim_file).unwrap(), b"DO_NOT_TOUCH");
+            let replaced_meta = fs::symlink_metadata(dst_dir.join("safe.txt")).unwrap();
+            assert!(!is_symlink_or_reparse(&replaced_meta));
+        }
+
+        // 4. Permanent delete on a tree containing a directory junction/symlink must remove the link
+        // cleanly (even on Windows) without deleting `outside/victim.txt`!
+        let del_sum = drain_with_policy(
+            spawn_delete(vec![src_dir.clone()], true),
+            |_| unreachable!(),
+        );
+        assert!(
+            del_sum.errors.is_empty(),
+            "delete errors: {:?}",
+            del_sum.errors
+        );
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(&victim_file).unwrap(), b"DO_NOT_TOUCH");
 
         let _ = fs::remove_dir_all(&root);
     }

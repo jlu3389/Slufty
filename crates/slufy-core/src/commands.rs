@@ -269,6 +269,185 @@ pub fn compact_command_shortcut(id: CommandId) -> Option<&'static str> {
     compact_command_shortcut_for(id, ShortcutPlatform::current())
 }
 
+/// Looks up the effective display shortcut for `id`, taking user `custom` overrides
+/// (keyed by `CommandDef::code`, where an empty string `""` means explicitly unbound)
+/// into account before falling back to `command_shortcut_for(id, platform)`.
+pub fn effective_shortcut_for(
+    id: CommandId,
+    platform: ShortcutPlatform,
+    custom: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    if let Some(cmd) = builtin_commands().iter().find(|c| c.id == id)
+        && let Some(override_chord) = custom.get(cmd.code)
+    {
+        let trimmed = override_chord.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if id == CommandId::COMMAND_BROWSER
+        && let Some(override_chord) = custom.get("cm_CommandBrowser")
+    {
+        let trimmed = override_chord.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    command_shortcut_for(id, platform).map(str::to_string)
+}
+
+/// Looks up the effective display shortcut for `id` on the current host OS.
+pub fn effective_shortcut(
+    id: CommandId,
+    custom: &std::collections::BTreeMap<String, String>,
+) -> Option<String> {
+    effective_shortcut_for(id, ShortcutPlatform::current(), custom)
+}
+
+/// Converts a human-readable display chord (such as `"Ctrl+Shift+T"`, `"F5"`, `"Shift+Del"`,
+/// `"Alt++"`, or `"⇧⌘F"`) into GPUI's keybinding string format (such as `"ctrl-shift-t"`,
+/// `"f5"`, `"shift-delete"`, `"alt-+"`, or `"shift-cmd-f"`).
+pub fn normalize_gpui_keystroke_for_bind(chord: &str) -> String {
+    let primary = chord.split(" / ").next().unwrap_or(chord).trim();
+    if primary.is_empty() {
+        return String::new();
+    }
+
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut cmd = false;
+    let mut rest = primary;
+
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('⌃') {
+            ctrl = true;
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('⌥') {
+            alt = true;
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('⇧') {
+            shift = true;
+            rest = after;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('⌘') {
+            cmd = true;
+            rest = after;
+            continue;
+        }
+
+        let mut matched_prefix = false;
+        for (prefix, flag) in [
+            ("control", 0u8),
+            ("ctrl", 0),
+            ("option", 1),
+            ("opt", 1),
+            ("alt", 1),
+            ("shift", 2),
+            ("command", 3),
+            ("super", 3),
+            ("meta", 3),
+            ("cmd", 3),
+            ("win", 3),
+        ] {
+            if rest.len() > prefix.len() && rest.is_char_boundary(prefix.len()) {
+                let head = &rest[..prefix.len()];
+                let tail = &rest[prefix.len()..];
+                if head.eq_ignore_ascii_case(prefix)
+                    && let Some(after_sep) =
+                        tail.strip_prefix('+').or_else(|| tail.strip_prefix('-'))
+                    && !after_sep.trim().is_empty()
+                {
+                    match flag {
+                        0 => ctrl = true,
+                        1 => alt = true,
+                        2 => shift = true,
+                        _ => cmd = true,
+                    }
+                    rest = after_sep;
+                    matched_prefix = true;
+                    break;
+                }
+            }
+        }
+        if !matched_prefix {
+            break;
+        }
+    }
+
+    let raw_key = rest.trim();
+    if raw_key.is_empty() {
+        return String::new();
+    }
+
+    let key = match raw_key.to_ascii_lowercase().as_str() {
+        "del" | "delete" | "⌦" => "delete".to_string(),
+        "esc" | "escape" | "⎋" => "escape".to_string(),
+        "enter" | "return" | "⏎" | "↩" => "enter".to_string(),
+        "bksp" | "backspace" | "⌫" => "backspace".to_string(),
+        "ins" | "insert" => "insert".to_string(),
+        "pgup" | "pageup" => "pageup".to_string(),
+        "pgdn" | "pagedown" => "pagedown".to_string(),
+        "space" | "␣" => "space".to_string(),
+        "tab" | "⇥" => "tab".to_string(),
+        "↑" => "up".to_string(),
+        "↓" => "down".to_string(),
+        "←" => "left".to_string(),
+        "→" => "right".to_string(),
+        "plus" => "+".to_string(),
+        "minus" => "-".to_string(),
+        "comma" => ",".to_string(),
+        "period" => ".".to_string(),
+        "slash" => "/".to_string(),
+        "backslash" => "\\".to_string(),
+        "backtick" | "grave" => "`".to_string(),
+        other => other.to_string(),
+    };
+
+    let mut out = String::new();
+    if ctrl {
+        out.push_str("ctrl-");
+    }
+    if alt {
+        out.push_str("alt-");
+    }
+    if shift {
+        out.push_str("shift-");
+    }
+    if cmd {
+        out.push_str("cmd-");
+    }
+    out.push_str(&key);
+    out
+}
+
+/// Checks whether `chord` conflicts with any other command's effective shortcut
+/// (ignoring `ignore_id`, comparing normalized keystrokes case-insensitively).
+pub fn find_shortcut_conflict(
+    ignore_id: CommandId,
+    chord: &str,
+    platform: ShortcutPlatform,
+    custom: &std::collections::BTreeMap<String, String>,
+) -> Option<&'static CommandDef> {
+    let needle = normalize_gpui_keystroke_for_bind(chord);
+    if needle.is_empty() {
+        return None;
+    }
+    builtin_commands().iter().find(|cmd| {
+        if cmd.id == ignore_id {
+            return false;
+        }
+        let Some(effective) = effective_shortcut_for(cmd.id, platform, custom) else {
+            return false;
+        };
+        effective
+            .split(" / ")
+            .any(|part| normalize_gpui_keystroke_for_bind(part) == needle)
+    })
+}
+
 pub fn builtin_commands() -> &'static [CommandDef] {
     const COMMANDS: &[CommandDef] = &[
         CommandDef {
@@ -1194,5 +1373,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn custom_shortcut_override_conflict_and_gpui_normalization_work() {
+        use std::collections::BTreeMap;
+
+        assert_eq!(
+            normalize_gpui_keystroke_for_bind("Ctrl+Shift+T"),
+            "ctrl-shift-t"
+        );
+        assert_eq!(normalize_gpui_keystroke_for_bind("F5"), "f5");
+        assert_eq!(
+            normalize_gpui_keystroke_for_bind("Shift+Del"),
+            "shift-delete"
+        );
+        assert_eq!(normalize_gpui_keystroke_for_bind("Alt++"), "alt-+");
+        assert_eq!(normalize_gpui_keystroke_for_bind("Ctrl+`"), "ctrl-`");
+        assert_eq!(normalize_gpui_keystroke_for_bind("⇧⌘F"), "shift-cmd-f");
+
+        let mut custom = BTreeMap::new();
+        assert_eq!(
+            effective_shortcut_for(
+                CommandId::COPY_FILES,
+                ShortcutPlatform::WindowsLinux,
+                &custom
+            ),
+            Some("F5".to_string())
+        );
+
+        // Conflict against built-in F5 (`cm_Copy`) when editing `cm_RenMov`
+        let hit = find_shortcut_conflict(
+            CommandId::MOVE_FILES,
+            "f5",
+            ShortcutPlatform::WindowsLinux,
+            &custom,
+        );
+        assert_eq!(hit.map(|c| c.id), Some(CommandId::COPY_FILES));
+
+        // Conflict against multi-chord built-in `"F8 / Del"` (`cm_Delete`)
+        let del_hit = find_shortcut_conflict(
+            CommandId::MOVE_FILES,
+            "Delete",
+            ShortcutPlatform::WindowsLinux,
+            &custom,
+        );
+        assert_eq!(del_hit.map(|c| c.id), Some(CommandId::DELETE_FILES));
+
+        // Unbinding `cm_Copy` via empty string clears effective shortcut and removes F5 conflict
+        custom.insert("cm_Copy".to_string(), String::new());
+        assert_eq!(
+            effective_shortcut_for(
+                CommandId::COPY_FILES,
+                ShortcutPlatform::WindowsLinux,
+                &custom
+            ),
+            None
+        );
+        assert!(
+            find_shortcut_conflict(
+                CommandId::MOVE_FILES,
+                "F5",
+                ShortcutPlatform::WindowsLinux,
+                &custom
+            )
+            .is_none()
+        );
+
+        // Overriding `cm_Copy` to `Ctrl+Shift+Y` updates effective shortcut and conflict detection
+        custom.insert("cm_Copy".to_string(), "Ctrl+Shift+Y".to_string());
+        assert_eq!(
+            effective_shortcut_for(
+                CommandId::COPY_FILES,
+                ShortcutPlatform::WindowsLinux,
+                &custom
+            ),
+            Some("Ctrl+Shift+Y".to_string())
+        );
+        assert_eq!(
+            find_shortcut_conflict(
+                CommandId::MOVE_FILES,
+                "shift+ctrl+y",
+                ShortcutPlatform::WindowsLinux,
+                &custom
+            )
+            .map(|c| c.id),
+            Some(CommandId::COPY_FILES)
+        );
     }
 }

@@ -34,10 +34,10 @@ The following transitive dependencies offer multiple license choices; Slufy elec
 
 ## 3. Permissive Direct & Transitive Dependencies
 
-All remaining external crates in `Cargo.lock` are licensed under permissive open-source licenses (`MIT`, `Apache-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `BSL-1.0`, `Unlicense`, `CC0-1.0`, `Unicode-3.0`, `bzip2-1.0.6`), including:
+All remaining external crates in `Cargo.lock` are licensed under permissive open-source licenses (`MIT`, `MIT-0`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `BSL-1.0`, `Unlicense`, `CC0-1.0`, `Unicode-3.0`, `bzip2-1.0.6`), including:
 
 - `gpui-kit` (UI framework & GPU rendering)
-- `memmap2`, `encoding_rs`, `ignore`, `image`, `regex`, `similar`, `notify`, `sysinfo`, `trash`, `libloading`, `jiff`, `serde`, `toml`, `anyhow`
+- `encoding_rs`, `ignore`, `image`, `regex`, `similar`, `notify`, `sysinfo`, `trash`, `libloading`, `jiff`, `serde`, `toml`, `anyhow`
 - `zip`, `sevenz-rust2`, `tar`, `flate2`, `zstd`, `lzma-rs`
 - `blake3`, `sha2`, `sha3`, `md-5`, `crc32fast`, `hex`, `base64`, `rustls`, `rustls-native-certs`, `rustls-pki-types`, `zeroize`
 
